@@ -1,15 +1,186 @@
 import { supabase } from './supabase';
-import { useStore } from './store';
-import { Match, Player, Table, Tournament } from './types';
+import { useStore, sanitizeClubId, setClubColumnAvailable } from './store';
+import { Match, MatchMetadata, Player, Table, Tournament } from './types';
 import { computeAllPlayersStats, createDefaultPlayerStats } from './utils/playerStats';
 import { generateFigurineSvg, isCustomPlayerPhoto } from './utils/avatar';
 import { applyCloudOverlayProjectsRow, isOverlayProjectsCloudRow } from './utils/liveOverlay';
 
-let isReceiving = false;
+let receivingDepth = 0;
+const isReceivingSync = () => receivingDepth > 0;
+
 let hasClubColumn = false;
-let channelsSubscribed = false;
+let subscribedClubId: string | null = null;
+let activeChannels: ReturnType<typeof supabase.channel>[] = [];
 let pendingInitSyncClubId: string | null = null;
 let pendingInitSyncPromise: Promise<void> | null = null;
+
+const logSupabaseError = (context: string) => ({ error }: { error: unknown }) => {
+  if (error) console.warn(`[Supabase] ${context}:`, error);
+};
+
+const deleteRowFromDB = (table: string, id: string, clubId: string) => {
+  let q = supabase.from(table).delete().eq('id', id);
+  if (hasClubColumn && clubId) {
+    q = q.eq('club_id', clubId);
+  }
+  q.then(logSupabaseError(`DELETE ${table}/${id}`));
+};
+
+const normalizeStreamUrl = (url: string | undefined): string | undefined => {
+  if (!url) return undefined;
+  const qIdx = url.indexOf('?overlay=');
+  if (qIdx !== -1 && typeof window !== 'undefined') {
+    const cleanPath = window.location.pathname.replace(/\/index\.html$/, '').replace(/\/+$/, '');
+    const base = (window.location.hostname === 'localhost' && __LAN_URL__)
+      ? __LAN_URL__.replace(/\/+$/, '')
+      : `${window.location.origin}${cleanPath}`;
+    return `${base}/${url.slice(qIdx)}`;
+  }
+  return url.replace(/\.github\.io\/\?overlay=/, '.github.io/billard-player-app/?overlay=');
+};
+
+// Helpers to extract / rehydrate compact match metadata stored inside tournoi2_tournaments.settings.matchMeta
+export const extractMatchMeta = (m?: Match): MatchMetadata | undefined => {
+  if (!m) return undefined;
+  const meta: MatchMetadata = {};
+  if (m.stage !== undefined) meta.stage = m.stage;
+  if (m.bracketRound !== undefined) meta.bracketRound = m.bracketRound;
+  if (m.bracketPosition !== undefined) meta.bracketPosition = m.bracketPosition;
+  if (m.nextMatchId !== undefined) meta.nextMatchId = m.nextMatchId;
+  if (m.loserMatchId !== undefined) meta.loserMatchId = m.loserMatchId;
+  if (m.bracketType !== undefined) meta.bracketType = m.bracketType;
+  if (m.targetSets !== undefined) meta.targetSets = m.targetSets;
+  if (m.durationMinutes !== undefined) meta.durationMinutes = m.durationMinutes;
+  if (m.handicapP1 !== undefined) meta.handicapP1 = m.handicapP1;
+  if (m.handicapP2 !== undefined) meta.handicapP2 = m.handicapP2;
+  if (m.poolName !== undefined) meta.poolName = m.poolName;
+  if (m.poolIndex !== undefined) meta.poolIndex = m.poolIndex;
+  if (m.liveStreamUrl !== undefined) meta.liveStreamUrl = m.liveStreamUrl;
+  return Object.keys(meta).length > 0 ? meta : undefined;
+};
+
+const isMatchMetaEqual = (a?: MatchMetadata, b?: MatchMetadata): boolean => {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.stage === b.stage &&
+    a.bracketRound === b.bracketRound &&
+    a.bracketPosition === b.bracketPosition &&
+    a.nextMatchId === b.nextMatchId &&
+    a.loserMatchId === b.loserMatchId &&
+    a.bracketType === b.bracketType &&
+    a.targetSets === b.targetSets &&
+    a.durationMinutes === b.durationMinutes &&
+    a.handicapP1 === b.handicapP1 &&
+    a.handicapP2 === b.handicapP2 &&
+    a.poolName === b.poolName &&
+    a.poolIndex === b.poolIndex &&
+    a.liveStreamUrl === b.liveStreamUrl
+  );
+};
+
+const buildTournamentMatchMeta = (
+  t: Tournament,
+  allMatches: Record<string, Match>
+): Record<string, MatchMetadata> => {
+  const result: Record<string, MatchMetadata> = {};
+  const existingMeta = t.settings?.matchMeta;
+  const knownIds = new Set<string>(t.matches || []);
+
+  Object.values(allMatches).forEach(m => {
+    if (m && m.tournamentId === t.id) {
+      knownIds.add(m.id);
+    }
+  });
+
+  if (existingMeta) {
+    Object.entries(existingMeta).forEach(([mId, meta]) => {
+      if (meta && (knownIds.size === 0 || knownIds.has(mId))) {
+        result[mId] = meta;
+      }
+    });
+  }
+
+  knownIds.forEach(mId => {
+    const m = allMatches[mId];
+    if (!m) return;
+    const extracted = extractMatchMeta(m);
+    if (extracted) {
+      result[mId] = extracted;
+    }
+  });
+
+  return result;
+};
+
+const applyMatchMeta = (match: Match, meta?: MatchMetadata, rawRow?: any): Match => {
+  if (!meta) return match;
+  const hasRawStage = Boolean(rawRow?.stage);
+  const hasRawRound = rawRow?.bracket_round !== undefined && rawRow?.bracket_round !== null;
+  const hasRawPos = rawRow?.bracket_position !== undefined && rawRow?.bracket_position !== null;
+  const hasRawNext = Boolean(rawRow?.next_match_id);
+  const hasRawLoser = Boolean(rawRow?.loser_match_id);
+  const hasRawBracketType = Boolean(rawRow?.bracket_type);
+  const hasRawTargetSets = Boolean(rawRow?.target_sets);
+  const hasRawDuration = rawRow?.duration_minutes !== undefined && rawRow?.duration_minutes !== null;
+  const hasRawH1 = Boolean(rawRow?.handicap_p1);
+  const hasRawH2 = Boolean(rawRow?.handicap_p2);
+  const hasRawPoolName = Boolean(rawRow?.pool_name);
+  const hasRawPoolIndex = rawRow?.pool_index !== undefined && rawRow?.pool_index !== null;
+  const hasRawStream = Boolean(rawRow?.live_stream_url);
+
+  return {
+    ...match,
+    stage: hasRawStage ? rawRow.stage : (meta.stage ?? match.stage),
+    bracketRound: hasRawRound ? rawRow.bracket_round : (meta.bracketRound ?? match.bracketRound),
+    bracketPosition: hasRawPos ? rawRow.bracket_position : (meta.bracketPosition ?? match.bracketPosition),
+    nextMatchId: hasRawNext ? rawRow.next_match_id : (meta.nextMatchId ?? match.nextMatchId),
+    loserMatchId: hasRawLoser ? rawRow.loser_match_id : (meta.loserMatchId ?? match.loserMatchId),
+    bracketType: hasRawBracketType ? rawRow.bracket_type : (meta.bracketType ?? match.bracketType),
+    targetSets: hasRawTargetSets ? rawRow.target_sets : (meta.targetSets ?? match.targetSets),
+    durationMinutes: hasRawDuration ? rawRow.duration_minutes : (meta.durationMinutes ?? match.durationMinutes),
+    handicapP1: hasRawH1 ? rawRow.handicap_p1 : (meta.handicapP1 ?? match.handicapP1),
+    handicapP2: hasRawH2 ? rawRow.handicap_p2 : (meta.handicapP2 ?? match.handicapP2),
+    poolName: hasRawPoolName ? rawRow.pool_name : (meta.poolName ?? match.poolName),
+    poolIndex: hasRawPoolIndex ? rawRow.pool_index : (meta.poolIndex ?? match.poolIndex),
+    liveStreamUrl: hasRawStream
+      ? rawRow.live_stream_url
+      : (normalizeStreamUrl(meta.liveStreamUrl) ?? match.liveStreamUrl)
+  };
+};
+
+const findMatchMetaInTournaments = (
+  tournaments: Record<string, Tournament>,
+  matchId: string,
+  tournamentId?: string
+): MatchMetadata | undefined => {
+  if (tournamentId && tournaments[tournamentId]?.settings?.matchMeta?.[matchId]) {
+    return tournaments[tournamentId].settings!.matchMeta![matchId];
+  }
+  for (const t of Object.values(tournaments)) {
+    const meta = t?.settings?.matchMeta?.[matchId];
+    if (meta) return meta;
+  }
+  return undefined;
+};
+
+// Lightweight structural check for player persisted fields to avoid write storms after stats recompute
+const havePlayerPersistedFieldsChanged = (prev: Player | undefined, next: Player): boolean => {
+  if (!prev) return true;
+  if (prev === next) return false;
+  if (
+    prev.name !== next.name ||
+    prev.level !== next.level ||
+    prev.avatarUrl !== next.avatarUrl ||
+    prev.clubId !== next.clubId ||
+    prev.clubName !== next.clubName ||
+    prev.clubLogoUrl !== next.clubLogoUrl
+  ) {
+    return true;
+  }
+  if (prev.stats === next.stats) return false;
+  return JSON.stringify(prev.stats || {}) !== JSON.stringify(next.stats || {});
+};
 
 // Helpers to map camelCase <-> snake_case
 export const mapPlayerToDB = (p: Player) => {
@@ -39,17 +210,6 @@ export const mapDBToPlayer = (d: any): Player => {
     clubLogoUrl: d.stats?.clubLogoUrl || d.club_logo_url || undefined,
     stats: d.stats || createDefaultPlayerStats()
   };
-};
-
-const normalizeStreamUrl = (url: string | undefined): string | undefined => {
-  if (!url) return undefined;
-  const qIdx = url.indexOf('?overlay=');
-  if (qIdx !== -1 && typeof window !== 'undefined') {
-    const cleanPath = window.location.pathname.replace(/\/index\.html$/, '').replace(/\/+$/, '');
-    const base = window.location.hostname === 'localhost' ? __LAN_URL__.replace(/\/+$/, '') : `${window.location.origin}${cleanPath}`;
-    return `${base}/${url.slice(qIdx)}`;
-  }
-  return url.replace(/\.github\.io\/\?overlay=/, '.github.io/billard-player-app/?overlay=');
 };
 
 const getSavedTableStream = (clubId: string | undefined, tableId: string): string | undefined => {
@@ -99,7 +259,41 @@ export const mapMatchToDB = (m: Match) => {
   return data;
 };
 
-export const mapDBToMatch = (d: any): Match => {
+const inferNextMatchIdFromId = (id?: string): string | undefined => {
+  if (!id) return undefined;
+  const ts = id.split('_').pop();
+  if (!ts) return undefined;
+  const roundMatch = id.match(/_(round128|round64|round32|round16|r128|r64|r32|r16|quarter|semi)_(\d+)_/);
+  if (roundMatch) {
+    const roundKey = roundMatch[1];
+    const posNum = parseInt(roundMatch[2], 10);
+    if (!isNaN(posNum) && posNum > 0) {
+      if (roundKey === 'semi') {
+        return `m_final_${ts}`;
+      }
+      const nextPrefixMap: Record<string, string> = {
+        round128: 'round64',
+        r128: 'round64',
+        round64: 'round32',
+        r64: 'round32',
+        round32: 'round16',
+        r32: 'round16',
+        round16: 'quarter',
+        r16: 'quarter',
+        quarter: 'semi'
+      };
+      const nextPrefix = nextPrefixMap[roundKey];
+      if (nextPrefix) {
+        return `m_${nextPrefix}_${Math.ceil(posNum / 2)}_${ts}`;
+      }
+    }
+  } else if (id.includes('_semi_')) {
+    return `m_final_${ts}`;
+  }
+  return undefined;
+};
+
+export const mapDBToMatch = (d: any, meta?: MatchMetadata): Match => {
   let stage: Match['stage'] = d.stage;
   if (!stage && d.id) {
     if (d.id.includes('_third_place_')) stage = 'third_place';
@@ -116,10 +310,10 @@ export const mapDBToMatch = (d: any): Match => {
   let bracketRound = (d.bracket_round !== undefined && d.bracket_round !== null) ? d.bracket_round : undefined;
   let bracketPosition = (d.bracket_position !== undefined && d.bracket_position !== null) ? d.bracket_position : undefined;
   if (bracketRound === undefined && d.id) {
-    if (d.id.includes('_round128_')) bracketRound = 1;
-    else if (d.id.includes('_round64_')) bracketRound = 2;
-    else if (d.id.includes('_round32_')) bracketRound = 3;
-    else if (d.id.includes('_round16_')) bracketRound = 4;
+    if (d.id.includes('_round128_') || d.id.includes('_r128_')) bracketRound = 1;
+    else if (d.id.includes('_round64_') || d.id.includes('_r64_')) bracketRound = 2;
+    else if (d.id.includes('_round32_') || d.id.includes('_r32_')) bracketRound = 3;
+    else if (d.id.includes('_round16_') || d.id.includes('_r16_')) bracketRound = 4;
     else if (d.id.includes('_quarter_')) bracketRound = 5;
     else if (d.id.includes('_semi_')) bracketRound = 6;
     else if (d.id.includes('_third_place_') || d.id.includes('_final_')) bracketRound = 7;
@@ -135,20 +329,10 @@ export const mapDBToMatch = (d: any): Match => {
     }
   }
 
-  let nextMatchId = d.next_match_id;
-  if (!nextMatchId && d.id) {
-    const ts = d.id.split('_').pop();
-    if (d.id.includes('_quarter_1_') || d.id.includes('_quarter_2_')) {
-      nextMatchId = `m_semi_1_${ts}`;
-    } else if (d.id.includes('_quarter_3_') || d.id.includes('_quarter_4_')) {
-      nextMatchId = `m_semi_2_${ts}`;
-    } else if (d.id.includes('_semi_')) {
-      nextMatchId = `m_final_${ts}`;
-    }
-  }
+  const nextMatchId = d.next_match_id || inferNextMatchIdFromId(d.id);
 
   let parsedTargetSets = d.target_sets || undefined;
-  let parsedDurationMinutes = d.duration_minutes !== undefined ? d.duration_minutes : undefined;
+  let parsedDurationMinutes = d.duration_minutes !== undefined && d.duration_minutes !== null ? d.duration_minutes : undefined;
   if (typeof d.id === 'string' && d.id.startsWith('m_live_')) {
     const parts = d.id.split('_');
     if (!parsedTargetSets) {
@@ -165,7 +349,7 @@ export const mapDBToMatch = (d: any): Match => {
     }
   }
 
-  return {
+  const baseMatch: Match = {
     id: d.id,
     clubId: d.club_id || undefined,
     tableId: d.status === 'finished' ? undefined : (d.table_id || undefined),
@@ -186,15 +370,28 @@ export const mapDBToMatch = (d: any): Match => {
     bracketRound,
     bracketPosition,
     nextMatchId,
+    loserMatchId: d.loser_match_id || undefined,
+    bracketType: d.bracket_type || undefined,
+    poolName: d.pool_name || undefined,
+    poolIndex: (d.pool_index !== undefined && d.pool_index !== null) ? d.pool_index : undefined,
     liveStreamUrl: d.live_stream_url || (d.table_id ? getSavedTableStream(d.club_id, d.table_id) : undefined) || undefined
   };
+
+  return applyMatchMeta(baseMatch, meta, d);
 };
 
-const mapTournamentToDB = (t: Tournament) => {
-  const settings = {
+const mapTournamentToDB = (t: Tournament, allMatches?: Record<string, Match>) => {
+  const matchMeta = allMatches ? buildTournamentMatchMeta(t, allMatches) : t.settings?.matchMeta;
+  const settings: any = {
     ...(t.settings || {}),
     finalStageLaunched: Boolean(t.finalStageLaunched ?? t.settings?.finalStageLaunched)
   };
+  if (matchMeta && Object.keys(matchMeta).length > 0) {
+    settings.matchMeta = matchMeta;
+  } else {
+    delete settings.matchMeta;
+  }
+
   const data: any = {
     id: t.id,
     name: t.name,
@@ -234,7 +431,7 @@ const saveClubStateCache = (state: {
   tournaments: Record<string, Tournament>;
 }) => {
   if (typeof window === 'undefined') return;
-  const clubId = state.currentClub.id;
+  const clubId = sanitizeClubId(state.currentClub.id);
   try {
     localStorage.setItem(`mb_state_cache_${clubId}`, JSON.stringify({
       players: state.players,
@@ -261,9 +458,219 @@ const saveClubStateCache = (state: {
   }
 };
 
+const setupRealtimeChannels = (clubId: string) => {
+  const cleanClubId = sanitizeClubId(clubId);
+  if (subscribedClubId === cleanClubId && activeChannels.length > 0) return;
+
+  for (const ch of activeChannels) {
+    supabase.removeChannel(ch);
+  }
+  activeChannels = [];
+  subscribedClubId = cleanClubId;
+
+  const tablesToSync = ['tournoi2_players', 'tournoi2_tables', 'tournoi2_matches', 'tournoi2_tournaments'];
+
+  tablesToSync.forEach(table => {
+    const storeKey = table.replace('tournoi2_', '') as 'players' | 'tables' | 'matches' | 'tournaments';
+
+    const handlePayload = (payload: any) => {
+      receivingDepth++;
+      try {
+        useStore.setState(state => {
+          if (payload.eventType === 'DELETE') {
+            const oldRow = payload.old || {};
+            if (!oldRow.id) return state;
+            if (hasClubColumn && oldRow.club_id && oldRow.club_id !== state.currentClub.id) {
+              return state;
+            }
+            if (!(oldRow.id in state[storeKey])) return state;
+            const newState = { ...state[storeKey] } as any;
+            delete newState[oldRow.id];
+            return { [storeKey]: newState };
+          }
+
+          const data = payload.new;
+          if (!data || !data.id) return state;
+          if (hasClubColumn && data.club_id && data.club_id !== state.currentClub.id) {
+            return state;
+          }
+
+          let mappedData: any;
+          if (storeKey === 'players') mappedData = mapDBToPlayer(data);
+          if (storeKey === 'tables') {
+            const existingT = state.tables[data.id];
+            const parsedT = mapDBToTable(data);
+            mappedData = {
+              ...existingT,
+              ...parsedT,
+              liveStreamUrl: parsedT.liveStreamUrl ?? existingT?.liveStreamUrl
+            };
+          }
+          if (storeKey === 'matches') {
+            const existingM = state.matches[data.id];
+            const meta = findMatchMetaInTournaments(state.tournaments, data.id, data.tournament_id || existingM?.tournamentId);
+            const parsedM = mapDBToMatch(data, meta);
+            mappedData = {
+              ...existingM,
+              ...parsedM,
+              targetSets: parsedM.targetSets ?? existingM?.targetSets,
+              durationMinutes: parsedM.durationMinutes ?? existingM?.durationMinutes,
+              handicapP1: parsedM.handicapP1 ?? existingM?.handicapP1,
+              handicapP2: parsedM.handicapP2 ?? existingM?.handicapP2,
+              stage: (data.stage || meta?.stage) ? parsedM.stage : (existingM?.stage || parsedM.stage),
+              bracketRound: parsedM.bracketRound ?? existingM?.bracketRound,
+              bracketPosition: parsedM.bracketPosition ?? existingM?.bracketPosition,
+              nextMatchId: parsedM.nextMatchId || existingM?.nextMatchId,
+              loserMatchId: parsedM.loserMatchId || existingM?.loserMatchId,
+              bracketType: parsedM.bracketType || existingM?.bracketType,
+              poolName: parsedM.poolName || existingM?.poolName,
+              poolIndex: parsedM.poolIndex ?? existingM?.poolIndex,
+              liveStreamUrl: parsedM.liveStreamUrl ?? existingM?.liveStreamUrl
+            };
+
+            // If match is finished, immediately clear tableId, free table, and recompute player stats!
+            if (mappedData.status === 'finished') {
+              mappedData.tableId = undefined;
+              const newTables = { ...state.tables };
+              let tableFreed = false;
+              Object.keys(newTables).forEach(tId => {
+                if (newTables[tId].currentMatchId === data.id) {
+                  newTables[tId] = { ...newTables[tId], status: 'free', currentMatchId: undefined };
+                  tableFreed = true;
+                }
+              });
+
+              const updatedMatches = {
+                ...state.matches,
+                [mappedData.id]: mappedData
+              };
+              const updatedPlayers = computeAllPlayersStats(state.players, updatedMatches, state.tournaments);
+
+              return {
+                matches: updatedMatches,
+                players: updatedPlayers,
+                ...(tableFreed ? { tables: newTables } : {})
+              };
+            }
+          }
+          if (storeKey === 'tournaments') {
+            if (isOverlayProjectsCloudRow(data)) {
+              applyCloudOverlayProjectsRow(state.currentClub.id, data);
+              return state;
+            }
+            const existingT = state.tournaments[data.id];
+            const parsedT = mapDBToTournament(data);
+            mappedData = {
+              ...existingT,
+              ...parsedT,
+              finalStageLaunched: parsedT.finalStageLaunched || existingT?.finalStageLaunched
+            };
+
+            // Rehydrate match metadata onto already-loaded matches if settings.matchMeta arrived
+            const incomingMeta = parsedT.settings?.matchMeta;
+            let rehydratedMatches: Record<string, Match> | undefined;
+            if (incomingMeta) {
+              Object.entries(incomingMeta).forEach(([mId, meta]) => {
+                const curM = state.matches[mId];
+                if (!curM || !meta) return;
+                const merged = applyMatchMeta(curM, meta);
+                if (!isMatchMetaEqual(extractMatchMeta(curM), extractMatchMeta(merged))) {
+                  if (!rehydratedMatches) rehydratedMatches = { ...state.matches };
+                  rehydratedMatches[mId] = merged;
+                }
+              });
+            }
+
+            const tourStreams = parsedT.settings?.tableLiveStreams;
+            let updatedTables: Record<string, Table> | undefined;
+            if (tourStreams && parsedT.status === 'ongoing') {
+              updatedTables = { ...state.tables };
+              Object.keys(updatedTables).forEach(tId => {
+                updatedTables![tId] = {
+                  ...updatedTables![tId],
+                  liveStreamUrl: normalizeStreamUrl(tourStreams[tId]) || getSavedTableStream(state.currentClub.id, tId) || undefined
+                };
+              });
+            }
+
+            if (updatedTables || rehydratedMatches) {
+              return {
+                tournaments: {
+                  ...state.tournaments,
+                  [mappedData.id]: mappedData
+                },
+                ...(updatedTables ? { tables: updatedTables } : {}),
+                ...(rehydratedMatches ? { matches: rehydratedMatches } : {})
+              };
+            }
+          }
+
+          if (storeKey === 'tables' && mappedData.status === 'occupied' && mappedData.currentMatchId) {
+            const currentM = state.matches[mappedData.currentMatchId];
+            if (currentM && currentM.status === 'finished') {
+              // Table was marked occupied by a finished match -> force free it
+              mappedData = { ...mappedData, status: 'free', currentMatchId: undefined };
+            } else if (currentM && currentM.tableId !== mappedData.id) {
+              const healedMatch = { ...currentM, tableId: mappedData.id };
+              if (state.isAdminActive) {
+                supabase.from('tournoi2_matches').upsert(mapMatchToDB(healedMatch)).then(
+                  logSupabaseError(`realtime heal match ${healedMatch.id}`)
+                );
+              }
+              return {
+                tables: { ...state.tables, [mappedData.id]: mappedData },
+                matches: { ...state.matches, [currentM.id]: healedMatch }
+              };
+            }
+          }
+
+          return {
+            [storeKey]: {
+              ...state[storeKey],
+              [mappedData.id]: {
+                ...(state[storeKey]?.[mappedData.id] || {}),
+                ...mappedData
+              }
+            }
+          };
+        });
+      } finally {
+        receivingDepth = Math.max(0, receivingDepth - 1);
+      }
+
+      // Only the active Admin device auto-dispatches next matches on Realtime updates
+      const data: any = payload.new;
+      if (
+        useStore.getState().isAdminActive &&
+        ((storeKey === 'matches' && data?.status === 'finished') || (storeKey === 'tables' && data?.status === 'free'))
+      ) {
+        setTimeout(() => {
+          if (useStore.getState().isAdminActive) {
+            useStore.getState().autoDispatchMatches();
+          }
+        }, 60);
+      }
+    };
+
+    const channel = supabase.channel(`public:${table}:${cleanClubId}`);
+    if (hasClubColumn) {
+      channel
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table, filter: `club_id=eq.${cleanClubId}` }, handlePayload)
+        .on('postgres_changes', { event: 'UPDATE', schema: 'public', table, filter: `club_id=eq.${cleanClubId}` }, handlePayload)
+        .on('postgres_changes', { event: 'DELETE', schema: 'public', table }, handlePayload);
+    } else {
+      channel.on('postgres_changes', { event: '*', schema: 'public', table }, handlePayload);
+    }
+    channel.subscribe();
+    activeChannels.push(channel);
+  });
+};
+
 // Initial fetch (deduplicated per club so parallel callers await the same fresh cloud sync)
 const runInitSync = async () => {
-  isReceiving = true;
+  const currentClubId = sanitizeClubId(useStore.getState().currentClub.id);
+
+  receivingDepth++;
   try {
     try {
       const testCol = await supabase.from('tournoi2_tables').select('club_id').limit(1);
@@ -271,8 +678,7 @@ const runInitSync = async () => {
     } catch {
       hasClubColumn = false;
     }
-
-    const currentClubId = useStore.getState().currentClub.id;
+    setClubColumnAvailable(hasClubColumn);
 
     let pQuery = supabase.from('tournoi2_players').select('*');
     let tQuery = supabase.from('tournoi2_tables').select('*');
@@ -293,6 +699,11 @@ const runInitSync = async () => {
       tourQuery
     ]);
 
+    if (playersRes.error) console.warn('[Supabase] initSync players error:', playersRes.error);
+    if (tablesRes.error) console.warn('[Supabase] initSync tables error:', tablesRes.error);
+    if (matchesRes.error) console.warn('[Supabase] initSync matches error:', matchesRes.error);
+    if (tournamentsRes.error) console.warn('[Supabase] initSync tournaments error:', tournamentsRes.error);
+
     const rawPlayers: Record<string, Player> = {};
     if (!playersRes.error && playersRes.data) {
       playersRes.data.forEach(d => rawPlayers[d.id] = mapDBToPlayer(d));
@@ -307,29 +718,45 @@ const runInitSync = async () => {
       Object.assign(rawTables, useStore.getState().tables);
     }
 
-    const rawMatches: Record<string, Match> = {};
-    if (!matchesRes.error && matchesRes.data) {
-      matchesRes.data.forEach(d => rawMatches[d.id] = mapDBToMatch(d));
-    } else {
-      Object.assign(rawMatches, useStore.getState().matches);
-    }
-
     const rawTournaments: Record<string, Tournament> = {};
+    const metaByMatchId: Record<string, MatchMetadata> = {};
     if (!tournamentsRes.error && tournamentsRes.data) {
       tournamentsRes.data.forEach(d => {
         if (isOverlayProjectsCloudRow(d)) {
           applyCloudOverlayProjectsRow(currentClubId, d);
           return;
         }
-        rawTournaments[d.id] = mapDBToTournament(d);
+        const tour = mapDBToTournament(d);
+        rawTournaments[tour.id] = tour;
+        if (tour.settings?.matchMeta) {
+          Object.entries(tour.settings.matchMeta).forEach(([mId, meta]) => {
+            if (meta) metaByMatchId[mId] = meta;
+          });
+        }
       });
     } else {
       Object.assign(rawTournaments, useStore.getState().tournaments);
+      Object.values(rawTournaments).forEach(tour => {
+        if (tour?.settings?.matchMeta) {
+          Object.entries(tour.settings.matchMeta).forEach(([mId, meta]) => {
+            if (meta) metaByMatchId[mId] = meta;
+          });
+        }
+      });
+    }
+
+    const rawMatches: Record<string, Match> = {};
+    if (!matchesRes.error && matchesRes.data) {
+      matchesRes.data.forEach(d => {
+        rawMatches[d.id] = mapDBToMatch(d, metaByMatchId[d.id]);
+      });
+    } else {
+      Object.assign(rawMatches, useStore.getState().matches);
     }
 
     // Restore any liveStreamUrls stored in the active tournament settings
     const ongoingTour = Object.values(rawTournaments).slice().reverse().find(t => t.status === 'ongoing');
-    const tourStreams = (ongoingTour?.settings as any)?.tableLiveStreams as Record<string, string> | undefined;
+    const tourStreams = ongoingTour?.settings?.tableLiveStreams;
     if (tourStreams) {
       Object.entries(tourStreams).forEach(([tId, url]) => {
         if (rawTables[tId] && url) {
@@ -349,9 +776,11 @@ const runInitSync = async () => {
     });
 
     // Auto-heal table <-> match associations if desynced
-    const currentTables = useStore.getState().tables;
-    const currentMatches = useStore.getState().matches;
-    const currentTournaments = useStore.getState().tournaments;
+    const stateNow = useStore.getState();
+    const shouldPersistHeal = stateNow.isAdminActive;
+    const currentTables = stateNow.tables;
+    const currentMatches = stateNow.matches;
+    const currentTournaments = stateNow.tournaments;
     const activeTournament = Object.values(currentTournaments).slice().reverse().find(t => t.status === 'ongoing');
     let tablesNeedUpdate = false;
     let matchesNeedUpdate = false;
@@ -365,19 +794,31 @@ const runInitSync = async () => {
         if (curM.status === 'finished') {
           updatedTables[table.id] = { ...table, status: 'free', currentMatchId: undefined };
           tablesNeedUpdate = true;
-          supabase.from('tournoi2_tables').upsert(mapTableToDB(updatedTables[table.id])).then();
+          if (shouldPersistHeal) {
+            supabase.from('tournoi2_tables').upsert(mapTableToDB(updatedTables[table.id])).then(
+              logSupabaseError(`initSync heal free table ${table.id}`)
+            );
+          }
         } else if (curM.tableId !== table.id) {
           updatedMatches[table.currentMatchId] = {
             ...curM,
             tableId: table.id
           };
           matchesNeedUpdate = true;
-          supabase.from('tournoi2_matches').upsert(mapMatchToDB(updatedMatches[table.currentMatchId])).then();
+          if (shouldPersistHeal) {
+            supabase.from('tournoi2_matches').upsert(mapMatchToDB(updatedMatches[table.currentMatchId])).then(
+              logSupabaseError(`initSync heal link match ${table.currentMatchId}`)
+            );
+          }
         }
       } else if (table.status === 'occupied' && (!table.currentMatchId || !updatedMatches[table.currentMatchId])) {
         updatedTables[table.id] = { ...table, status: 'free', currentMatchId: undefined };
         tablesNeedUpdate = true;
-        supabase.from('tournoi2_tables').upsert(mapTableToDB(updatedTables[table.id])).then();
+        if (shouldPersistHeal) {
+          supabase.from('tournoi2_tables').upsert(mapTableToDB(updatedTables[table.id])).then(
+            logSupabaseError(`initSync heal orphan table ${table.id}`)
+          );
+        }
       }
     });
 
@@ -397,7 +838,11 @@ const runInitSync = async () => {
         ) {
           updatedMatches[m.id] = { ...m, status: 'pending', tableId: undefined };
           matchesNeedUpdate = true;
-          supabase.from('tournoi2_matches').upsert(mapMatchToDB(updatedMatches[m.id])).then();
+          if (shouldPersistHeal) {
+            supabase.from('tournoi2_matches').upsert(mapMatchToDB(updatedMatches[m.id])).then(
+              logSupabaseError(`initSync heal stuck playing match ${m.id}`)
+            );
+          }
         }
       });
     }
@@ -414,11 +859,19 @@ const runInitSync = async () => {
             if (curM) {
               updatedMatches[curM.id] = { ...curM, tableId: undefined, status: curM.status === 'playing' ? 'finished' : curM.status };
               matchesNeedUpdate = true;
-              supabase.from('tournoi2_matches').upsert(mapMatchToDB(updatedMatches[curM.id])).then();
+              if (shouldPersistHeal) {
+                supabase.from('tournoi2_matches').upsert(mapMatchToDB(updatedMatches[curM.id])).then(
+                  logSupabaseError(`initSync clean foreign match ${curM.id}`)
+                );
+              }
             }
             updatedTables[tId] = { ...table, status: 'free', currentMatchId: undefined };
             tablesNeedUpdate = true;
-            supabase.from('tournoi2_tables').upsert(mapTableToDB(updatedTables[tId])).then();
+            if (shouldPersistHeal) {
+              supabase.from('tournoi2_tables').upsert(mapTableToDB(updatedTables[tId])).then(
+                logSupabaseError(`initSync clean foreign table ${tId}`)
+              );
+            }
           }
         }
       });
@@ -427,7 +880,11 @@ const runInitSync = async () => {
         if (m.tournamentId !== activeTournament.id && m.tableId && tourTableIds.includes(m.tableId)) {
           updatedMatches[m.id] = { ...m, tableId: undefined, status: m.status === 'playing' ? 'finished' : m.status };
           matchesNeedUpdate = true;
-          supabase.from('tournoi2_matches').upsert(mapMatchToDB(updatedMatches[m.id])).then();
+          if (shouldPersistHeal) {
+            supabase.from('tournoi2_matches').upsert(mapMatchToDB(updatedMatches[m.id])).then(
+              logSupabaseError(`initSync detach foreign match ${m.id}`)
+            );
+          }
         }
       });
     }
@@ -439,164 +896,22 @@ const runInitSync = async () => {
     if (matchesNeedUpdate) {
       useStore.setState({ matches: updatedMatches });
     }
-
-    // Auto-dispatch any ready tournament matches to available free tables
-    useStore.getState().autoDispatchMatches();
-    saveClubStateCache(useStore.getState());
   } finally {
-    isReceiving = false;
+    receivingDepth = Math.max(0, receivingDepth - 1);
   }
 
-  if (channelsSubscribed) return;
-  channelsSubscribed = true;
+  // Trigger auto-dispatch AFTER receiving completes, and ONLY when Admin is active
+  if (useStore.getState().isAdminActive) {
+    useStore.getState().autoDispatchMatches();
+  }
+  saveClubStateCache(useStore.getState());
 
-  // Setup Realtime Subscriptions
-  const tablesToSync = ['tournoi2_players', 'tournoi2_tables', 'tournoi2_matches', 'tournoi2_tournaments'];
-  
-  tablesToSync.forEach(table => {
-    supabase.channel(`public:${table}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table }, payload => {
-        isReceiving = true;
-        const storeKey = table.replace('tournoi2_', '') as 'players' | 'tables' | 'matches' | 'tournaments';
-        
-        try {
-          useStore.setState(state => {
-            if (payload.eventType === 'DELETE') {
-              const newState = { ...state[storeKey] } as any;
-              delete newState[payload.old.id];
-              return { [storeKey]: newState };
-            }
-            
-            const data = payload.new;
-            if (hasClubColumn && data.club_id && data.club_id !== state.currentClub.id) {
-              return state;
-            }
-            let mappedData: any;
-            if (storeKey === 'players') mappedData = mapDBToPlayer(data);
-            if (storeKey === 'tables') {
-              const existingT = state.tables[data.id];
-              const parsedT = mapDBToTable(data);
-              mappedData = {
-                ...existingT,
-                ...parsedT,
-                liveStreamUrl: parsedT.liveStreamUrl ?? existingT?.liveStreamUrl
-              };
-            }
-            if (storeKey === 'matches') {
-              const existingM = state.matches[data.id];
-              const parsedM = mapDBToMatch(data);
-              mappedData = {
-                ...existingM,
-                ...parsedM,
-                targetSets: parsedM.targetSets ?? existingM?.targetSets,
-                durationMinutes: parsedM.durationMinutes ?? existingM?.durationMinutes,
-                handicapP1: parsedM.handicapP1 ?? existingM?.handicapP1,
-                handicapP2: parsedM.handicapP2 ?? existingM?.handicapP2,
-                stage: parsedM.stage || existingM?.stage,
-                bracketRound: parsedM.bracketRound ?? existingM?.bracketRound,
-                bracketPosition: parsedM.bracketPosition ?? existingM?.bracketPosition,
-                nextMatchId: parsedM.nextMatchId || existingM?.nextMatchId,
-                liveStreamUrl: parsedM.liveStreamUrl ?? existingM?.liveStreamUrl
-              };
-
-              // If match is finished, immediately clear tableId, free table, and recompute player stats!
-              if (mappedData.status === 'finished') {
-                mappedData.tableId = undefined;
-                const newTables = { ...state.tables };
-                let tableFreed = false;
-                Object.keys(newTables).forEach(tId => {
-                  if (newTables[tId].currentMatchId === data.id) {
-                    newTables[tId] = { ...newTables[tId], status: 'free', currentMatchId: undefined };
-                    tableFreed = true;
-                  }
-                });
-
-                const updatedMatches = {
-                  ...state.matches,
-                  [mappedData.id]: mappedData
-                };
-                const updatedPlayers = computeAllPlayersStats(state.players, updatedMatches, state.tournaments);
-
-                return {
-                  matches: updatedMatches,
-                  players: updatedPlayers,
-                  ...(tableFreed ? { tables: newTables } : {})
-                };
-              }
-            }
-            if (storeKey === 'tournaments') {
-              if (isOverlayProjectsCloudRow(data)) {
-                applyCloudOverlayProjectsRow(state.currentClub.id, data);
-                return state;
-              }
-              const existingT = state.tournaments[data.id];
-              const parsedT = mapDBToTournament(data);
-              mappedData = {
-                ...existingT,
-                ...parsedT,
-                finalStageLaunched: parsedT.finalStageLaunched || existingT?.finalStageLaunched
-              };
-              const tourStreams = (parsedT.settings as any)?.tableLiveStreams as Record<string, string> | undefined;
-              if (tourStreams && parsedT.status === 'ongoing') {
-                const updatedTables = { ...state.tables };
-                Object.keys(updatedTables).forEach(tId => {
-                  updatedTables[tId] = {
-                    ...updatedTables[tId],
-                    liveStreamUrl: normalizeStreamUrl(tourStreams[tId]) || getSavedTableStream(state.currentClub.id, tId) || undefined
-                  };
-                });
-                return {
-                  tournaments: {
-                    ...state.tournaments,
-                    [mappedData.id]: mappedData
-                  },
-                  tables: updatedTables
-                };
-              }
-            }
-
-            if (storeKey === 'tables' && mappedData.status === 'occupied' && mappedData.currentMatchId) {
-              const currentM = state.matches[mappedData.currentMatchId];
-              if (currentM && currentM.status === 'finished') {
-                // Table was marked occupied by a finished match -> force free it
-                mappedData = { ...mappedData, status: 'free', currentMatchId: undefined };
-              } else if (currentM && currentM.tableId !== mappedData.id) {
-                const healedMatch = { ...currentM, tableId: mappedData.id };
-                supabase.from('tournoi2_matches').upsert(mapMatchToDB(healedMatch)).then();
-                return {
-                  tables: { ...state.tables, [mappedData.id]: mappedData },
-                  matches: { ...state.matches, [currentM.id]: healedMatch }
-                };
-              }
-            }
-
-            return {
-              [storeKey]: {
-                ...state[storeKey],
-                [mappedData.id]: {
-                  ...(state[storeKey]?.[mappedData.id] || {}),
-                  ...mappedData
-                }
-              }
-            };
-          });
-        } finally {
-          isReceiving = false;
-        }
-        
-        // Dispatch next matches if a match finished or table was freed
-        const data: any = payload.new;
-        if ((storeKey === 'matches' && data?.status === 'finished') || (storeKey === 'tables' && data?.status === 'free')) {
-          setTimeout(() => {
-            useStore.getState().autoDispatchMatches();
-          }, 60);
-        }
-      }).subscribe();
-  });
+  // Subscribe (or re-subscribe if club changed) to Realtime channels scoped to this club
+  setupRealtimeChannels(currentClubId);
 };
 
 export const initSync = async (): Promise<void> => {
-  const clubId = useStore.getState().currentClub.id;
+  const clubId = sanitizeClubId(useStore.getState().currentClub.id);
   if (pendingInitSyncPromise && pendingInitSyncClubId === clubId) {
     return pendingInitSyncPromise;
   }
@@ -641,16 +956,28 @@ export const fetchFreshMatchForLaunch = async (matchId?: string, tableId?: strin
   let match = findInStore();
   if (match) return match;
 
+  const currentClubId = sanitizeClubId(useStore.getState().currentClub.id);
+
   if (matchId) {
     try {
-      const { data: dbMatch } = await supabase
+      let q = supabase
         .from('tournoi2_matches')
         .select('*')
-        .eq('id', matchId)
-        .maybeSingle();
+        .eq('id', matchId);
+      if (hasClubColumn) {
+        q = q.or(`club_id.eq.${currentClubId},club_id.is.null`);
+      }
+      const { data: dbMatch, error } = await q.maybeSingle();
+      if (error) console.warn('[Supabase] fetchFreshMatchForLaunch match error:', error);
       if (dbMatch) {
-        const fetched = mapDBToMatch(dbMatch);
-        useStore.setState(s => ({ matches: { ...s.matches, [fetched.id]: fetched } }));
+        const meta = findMatchMetaInTournaments(useStore.getState().tournaments, dbMatch.id, dbMatch.tournament_id);
+        const fetched = mapDBToMatch(dbMatch, meta);
+        receivingDepth++;
+        try {
+          useStore.setState(s => ({ matches: { ...s.matches, [fetched.id]: fetched } }));
+        } finally {
+          receivingDepth = Math.max(0, receivingDepth - 1);
+        }
         return fetched;
       }
     } catch (dbErr) {
@@ -660,32 +987,58 @@ export const fetchFreshMatchForLaunch = async (matchId?: string, tableId?: strin
 
   if (tableId) {
     try {
-      const { data: dbTableMatches } = await supabase
+      let q = supabase
         .from('tournoi2_matches')
         .select('*')
         .eq('table_id', tableId)
         .neq('status', 'finished')
         .limit(1);
+      if (hasClubColumn) {
+        q = q.or(`club_id.eq.${currentClubId},club_id.is.null`);
+      }
+      const { data: dbTableMatches, error: tmErr } = await q;
+      if (tmErr) console.warn('[Supabase] fetchFreshMatchForLaunch table match error:', tmErr);
       if (dbTableMatches && dbTableMatches.length > 0) {
-        const fetched = mapDBToMatch(dbTableMatches[0]);
-        useStore.setState(s => ({ matches: { ...s.matches, [fetched.id]: fetched } }));
+        const row = dbTableMatches[0];
+        const meta = findMatchMetaInTournaments(useStore.getState().tournaments, row.id, row.tournament_id);
+        const fetched = mapDBToMatch(row, meta);
+        receivingDepth++;
+        try {
+          useStore.setState(s => ({ matches: { ...s.matches, [fetched.id]: fetched } }));
+        } finally {
+          receivingDepth = Math.max(0, receivingDepth - 1);
+        }
         return fetched;
       }
 
-      const { data: dbTable } = await supabase
+      let tq = supabase
         .from('tournoi2_tables')
         .select('current_match_id')
-        .eq('id', tableId)
-        .maybeSingle();
+        .eq('id', tableId);
+      if (hasClubColumn) {
+        tq = tq.or(`club_id.eq.${currentClubId},club_id.is.null`);
+      }
+      const { data: dbTable, error: tErr } = await tq.maybeSingle();
+      if (tErr) console.warn('[Supabase] fetchFreshMatchForLaunch table error:', tErr);
       if (dbTable?.current_match_id) {
-        const { data: dbTargetMatch } = await supabase
+        let mq = supabase
           .from('tournoi2_matches')
           .select('*')
-          .eq('id', dbTable.current_match_id)
-          .maybeSingle();
+          .eq('id', dbTable.current_match_id);
+        if (hasClubColumn) {
+          mq = mq.or(`club_id.eq.${currentClubId},club_id.is.null`);
+        }
+        const { data: dbTargetMatch, error: mErr } = await mq.maybeSingle();
+        if (mErr) console.warn('[Supabase] fetchFreshMatchForLaunch target match error:', mErr);
         if (dbTargetMatch) {
-          const fetched = mapDBToMatch(dbTargetMatch);
-          useStore.setState(s => ({ matches: { ...s.matches, [fetched.id]: fetched } }));
+          const meta = findMatchMetaInTournaments(useStore.getState().tournaments, dbTargetMatch.id, dbTargetMatch.tournament_id);
+          const fetched = mapDBToMatch(dbTargetMatch, meta);
+          receivingDepth++;
+          try {
+            useStore.setState(s => ({ matches: { ...s.matches, [fetched.id]: fetched } }));
+          } finally {
+            receivingDepth = Math.max(0, receivingDepth - 1);
+          }
           if (fetched.status !== 'finished' || matchId) {
             return fetched;
           }
@@ -715,17 +1068,23 @@ useStore.subscribe(async (state, prevState) => {
     saveClubStateCache(state);
   }
 
-  if (isReceiving) return;
+  if (isReceivingSync()) return;
 
-  // Diff Players
+  const clubId = sanitizeClubId(state.currentClub.id);
+
+  // Diff Players (skip unchanged persisted fields to prevent write storms after stats recompute)
   if (state.players !== prevState.players) {
     for (const id in state.players) {
-      if (state.players[id] !== prevState.players[id]) {
-        supabase.from('tournoi2_players').upsert(mapPlayerToDB(state.players[id])).then();
+      if (havePlayerPersistedFieldsChanged(prevState.players[id], state.players[id])) {
+        supabase.from('tournoi2_players').upsert(mapPlayerToDB(state.players[id])).then(
+          logSupabaseError(`UPSERT tournoi2_players/${id}`)
+        );
       }
     }
     for (const id in prevState.players) {
-      if (!state.players[id]) supabase.from('tournoi2_players').delete().eq('id', id).then();
+      if (!state.players[id]) {
+        deleteRowFromDB('tournoi2_players', id, clubId);
+      }
     }
   }
 
@@ -733,38 +1092,69 @@ useStore.subscribe(async (state, prevState) => {
   if (state.tables !== prevState.tables) {
     for (const id in state.tables) {
       if (state.tables[id] !== prevState.tables[id]) {
-        supabase.from('tournoi2_tables').upsert(mapTableToDB(state.tables[id]))
-          .then(({ error }) => {
-            if (error) console.error("Supabase UPSERT Error (tables):", error);
-          });
+        supabase.from('tournoi2_tables').upsert(mapTableToDB(state.tables[id])).then(
+          logSupabaseError(`UPSERT tournoi2_tables/${id}`)
+        );
       }
     }
     for (const id in prevState.tables) {
-      if (!state.tables[id]) supabase.from('tournoi2_tables').delete().eq('id', id).then();
+      if (!state.tables[id]) {
+        deleteRowFromDB('tournoi2_tables', id, clubId);
+      }
     }
   }
 
-  // Diff Matches
+  // Diff Matches & detect tournament matchMeta updates
+  const metaTouchedTournamentIds = new Set<string>();
   if (state.matches !== prevState.matches) {
     for (const id in state.matches) {
-      if (state.matches[id] !== prevState.matches[id]) {
-        supabase.from('tournoi2_matches').upsert(mapMatchToDB(state.matches[id])).then();
+      const nextM = state.matches[id];
+      const prevM = prevState.matches[id];
+      if (nextM !== prevM) {
+        supabase.from('tournoi2_matches').upsert(mapMatchToDB(nextM)).then(
+          logSupabaseError(`UPSERT tournoi2_matches/${id}`)
+        );
+        if (nextM.tournamentId && state.tournaments[nextM.tournamentId]) {
+          const nextMeta = extractMatchMeta(nextM);
+          const prevMeta = extractMatchMeta(prevM);
+          if (!isMatchMetaEqual(prevMeta, nextMeta)) {
+            metaTouchedTournamentIds.add(nextM.tournamentId);
+          }
+        }
       }
     }
     for (const id in prevState.matches) {
-      if (!state.matches[id]) supabase.from('tournoi2_matches').delete().eq('id', id).then();
+      if (!state.matches[id]) {
+        deleteRowFromDB('tournoi2_matches', id, clubId);
+      }
     }
   }
 
-  // Diff Tournaments
+  // Diff Tournaments (embeds compact matchMeta inside settings JSONB)
+  const upsertedTournamentIds = new Set<string>();
   if (state.tournaments !== prevState.tournaments) {
     for (const id in state.tournaments) {
       if (state.tournaments[id] !== prevState.tournaments[id]) {
-        supabase.from('tournoi2_tournaments').upsert(mapTournamentToDB(state.tournaments[id])).then();
+        upsertedTournamentIds.add(id);
+        supabase.from('tournoi2_tournaments').upsert(mapTournamentToDB(state.tournaments[id], state.matches)).then(
+          logSupabaseError(`UPSERT tournoi2_tournaments/${id}`)
+        );
       }
     }
     for (const id in prevState.tournaments) {
-      if (!state.tournaments[id]) supabase.from('tournoi2_tournaments').delete().eq('id', id).then();
+      if (!state.tournaments[id]) {
+        deleteRowFromDB('tournoi2_tournaments', id, clubId);
+      }
     }
   }
+
+  // Push refreshed matchMeta if match metadata changed without tournament object changing
+  metaTouchedTournamentIds.forEach(tId => {
+    if (upsertedTournamentIds.has(tId)) return;
+    const tour = state.tournaments[tId];
+    if (!tour) return;
+    supabase.from('tournoi2_tournaments').upsert(mapTournamentToDB(tour, state.matches)).then(
+      logSupabaseError(`UPSERT tournoi2_tournaments matchMeta/${tId}`)
+    );
+  });
 });

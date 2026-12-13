@@ -36,14 +36,12 @@ const sortMatches = (a: Match, b: Match) =>
   (a.bracketPosition ?? 0) - (b.bracketPosition ?? 0) || a.id.localeCompare(b.id);
 
 function buildColumns(finalMatches: Match[]): Column[] {
+  const isDoubleKO = finalMatches.some(m => m.bracketType === 'winner' || m.bracketType === 'loser' || m.bracketType === 'grand_final');
   const winnerCols = new Map<number, Column>();
   const loserCols = new Map<number, Column>();
   const grand: Match[] = [];
 
   finalMatches.forEach(m => {
-    if (m.stage === 'third_place') {
-      return;
-    }
     if (m.bracketType === 'grand_final') {
       grand.push(m);
       return;
@@ -54,6 +52,22 @@ function buildColumns(finalMatches: Match[]): Column[] {
         loserCols.set(r, { key: `L${r}`, title: `Repêchage ${loserCols.size + 1}`, section: 'loser', matches: [] });
       }
       loserCols.get(r)!.matches.push(m);
+      return;
+    }
+    if (m.stage === 'third_place') {
+      return;
+    }
+    if (isDoubleKO || m.bracketType === 'winner') {
+      const r = m.bracketRound ?? 0;
+      if (!winnerCols.has(r)) {
+        winnerCols.set(r, {
+          key: `WR${r}`,
+          title: `Gagnants T${r}`,
+          section: 'main',
+          matches: []
+        });
+      }
+      winnerCols.get(r)!.matches.push(m);
       return;
     }
     const stageIdx = m.stage ? STAGE_ORDER.indexOf(m.stage) : -1;
@@ -70,17 +84,31 @@ function buildColumns(finalMatches: Match[]): Column[] {
   });
 
   const cols: Column[] = [];
-  Array.from(winnerCols.keys())
-    .sort((a, b) => a - b)
-    .forEach(k => cols.push(winnerCols.get(k)!));
+  const sortedWinnerKeys = Array.from(winnerCols.keys()).sort((a, b) => a - b);
+  sortedWinnerKeys.forEach((k, idx) => {
+    const col = winnerCols.get(k)!;
+    if (isDoubleKO) {
+      if (idx === sortedWinnerKeys.length - 1) {
+        col.title = 'Finale WB';
+      } else if (idx === sortedWinnerKeys.length - 2) {
+        col.title = '1/2 WB';
+      } else {
+        const firstStage = col.matches[0]?.stage;
+        col.title = (firstStage && firstStage !== 'semi' && STAGE_TITLES[firstStage])
+          ? `${STAGE_TITLES[firstStage]} WB`
+          : `Gagnants T${idx + 1}`;
+      }
+    }
+    cols.push(col);
+  });
   if (grand.length > 0) cols.push({ key: 'GF', title: 'Grande Finale', section: 'main', matches: grand });
-  Array.from(loserCols.keys())
-    .sort((a, b) => a - b)
-    .forEach((k, i) => {
-      const c = loserCols.get(k)!;
-      c.title = `Repêchage ${i + 1}`;
-      cols.push(c);
-    });
+
+  const sortedLoserKeys = Array.from(loserCols.keys()).sort((a, b) => a - b);
+  sortedLoserKeys.forEach((k, i) => {
+    const c = loserCols.get(k)!;
+    c.title = i === sortedLoserKeys.length - 1 ? 'Finale LB' : `Repêchage ${i + 1}`;
+    cols.push(c);
+  });
 
   cols.forEach(c => c.matches.sort(sortMatches));
   return cols;
@@ -117,7 +145,7 @@ export const LiveBracketWall: React.FC<LiveBracketWallProps> = ({ tournamentId }
   const mainCols = columns.filter(c => c.section === 'main');
   const loserCols = columns.filter(c => c.section === 'loser');
 
-  const thirdPlace = finalMatches.filter(m => m.stage === 'third_place');
+  const thirdPlace = finalMatches.filter(m => m.stage === 'third_place' && m.bracketType !== 'loser');
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
@@ -125,6 +153,7 @@ export const LiveBracketWall: React.FC<LiveBracketWallProps> = ({ tournamentId }
   const [scale, setScale] = useState(1);
   const [links, setLinks] = useState<Array<{ id: string; d: string; done: boolean; live: boolean }>>([]);
   const [size, setSize] = useState({ w: 0, h: 0 });
+  const [layoutTick, setLayoutTick] = useState(0);
 
   const matchById = useMemo(() => {
     const map: Record<string, Match> = {};
@@ -132,8 +161,9 @@ export const LiveBracketWall: React.FC<LiveBracketWallProps> = ({ tournamentId }
     return map;
   }, [finalMatches]);
 
+  // 1. Mesurer la taille du contenu et recalculer le scale sur resize / changement de structure
   useLayoutEffect(() => {
-    const compute = () => {
+    const measureScale = () => {
       const content = contentRef.current;
       const container = containerRef.current;
       if (!content || !container) return;
@@ -141,11 +171,30 @@ export const LiveBracketWall: React.FC<LiveBracketWallProps> = ({ tournamentId }
       const cw = content.scrollWidth;
       const ch = content.scrollHeight;
       const s = Math.min(1, container.clientWidth / (cw + 8), container.clientHeight / (ch + 8));
-      setScale(s > 0 ? s : 1);
-      setSize({ w: cw, h: ch });
+      const nextScale = s > 0 ? s : 1;
+      setScale(prev => (Math.abs(prev - nextScale) > 0.001 ? nextScale : prev));
+      setSize(prev => (prev.w !== cw || prev.h !== ch ? { w: cw, h: ch } : prev));
+      setLayoutTick(t => t + 1);
+    };
 
+    measureScale();
+    const ro = new ResizeObserver(() => measureScale());
+    if (containerRef.current) ro.observe(containerRef.current);
+    window.addEventListener('resize', measureScale);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', measureScale);
+    };
+  }, [finalMatches, columns.length]);
+
+  // 2. Recalculer les courbes SVG APRÈS l'application du scale dans le DOM
+  useLayoutEffect(() => {
+    const computeLinks = () => {
+      const content = contentRef.current;
+      if (!content) return;
+      const cw = content.scrollWidth;
       const base = content.getBoundingClientRect();
-      const currentScale = base.width / (cw || 1) || 1;
+      const currentScale = base.width / (cw || 1) || scale || 1;
       const next: Array<{ id: string; d: string; done: boolean; live: boolean }> = [];
 
       finalMatches.forEach(m => {
@@ -171,22 +220,16 @@ export const LiveBracketWall: React.FC<LiveBracketWallProps> = ({ tournamentId }
       setLinks(next);
     };
 
-    compute();
-    const ro = new ResizeObserver(() => compute());
-    if (containerRef.current) ro.observe(containerRef.current);
-    window.addEventListener('resize', compute);
-    return () => {
-      ro.disconnect();
-      window.removeEventListener('resize', compute);
-    };
-  }, [finalMatches, matchById, columns.length]);
+    computeLinks();
+    const rafId = window.requestAnimationFrame(computeLinks);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [scale, size.w, size.h, layoutTick, finalMatches, matchById, columns.length]);
 
   // Petit rafraîchissement différé pour que la mise en page (polices, images) soit stabilisée
-  const [, force] = useState(0);
   useEffect(() => {
-    const t = setTimeout(() => force(n => n + 1), 400);
+    const t = setTimeout(() => setLayoutTick(n => n + 1), 350);
     return () => clearTimeout(t);
-  }, [tournament?.id]);
+  }, [tournament?.id, finalMatches.length]);
 
   if (!tournament || finalMatches.length === 0) {
     return (
@@ -196,9 +239,9 @@ export const LiveBracketWall: React.FC<LiveBracketWallProps> = ({ tournamentId }
     );
   }
 
-  const renderPlayerRow = (pid: string, score: number, isWinner: boolean, showScore: boolean) => {
+  const renderPlayerRow = (pid: string, score: number, isWinner: boolean, showScore: boolean, matchIsBye = false) => {
     const p = pid ? players[pid] : undefined;
-    const isBye = pid.toUpperCase().includes('BYE');
+    const isBye = pid.toUpperCase().includes('BYE') || (!pid && matchIsBye);
     return (
       <div style={{
         display: 'flex',
@@ -261,9 +304,9 @@ export const LiveBracketWall: React.FC<LiveBracketWallProps> = ({ tournamentId }
           flexShrink: 0
         }}
       >
-        {renderPlayerRow(m.player1Id, m.score1, w1, !bye && (finished || live))}
+        {renderPlayerRow(m.player1Id, m.score1, w1, !bye && (finished || live), bye)}
         <div style={{ height: '1px', background: 'rgba(255,255,255,0.1)' }} />
-        {renderPlayerRow(m.player2Id, m.score2, w2, !bye && (finished || live))}
+        {renderPlayerRow(m.player2Id, m.score2, w2, !bye && (finished || live), bye)}
         {live && (
           <span style={{
             position: 'absolute',

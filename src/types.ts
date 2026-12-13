@@ -92,6 +92,22 @@ export type Match = {
   liveStreamUrl?: string;
 };
 
+export type MatchMetadata = {
+  stage?: MatchStage;
+  bracketRound?: number;
+  bracketPosition?: number;
+  nextMatchId?: string;
+  loserMatchId?: string;
+  bracketType?: 'winner' | 'loser' | 'grand_final';
+  targetSets?: number;
+  durationMinutes?: number;
+  handicapP1?: number;
+  handicapP2?: number;
+  poolName?: string;
+  poolIndex?: number;
+  liveStreamUrl?: string;
+};
+
 export type TournamentFormat = 'cartesien' | 'robin' | 'double_ko' | 'double_ko_bracket' | 'direct_ko';
 
 export type TournamentSettings = {
@@ -140,6 +156,11 @@ export type TournamentSettings = {
   thirdPlaceNbSetsPrestige?: number;
   thirdPlaceNbSetsMixed?: number;
   thirdPlaceHandicapAmateurSets?: number;
+
+  // Métadonnées compactes des matchs stockées dans le JSONB settings (compatible schéma SQL minimal)
+  matchMeta?: Record<string, MatchMetadata>;
+  // Liens live par billard persistés en JSONB
+  tableLiveStreams?: Record<string, string>;
 };
 
 export type Tournament = {

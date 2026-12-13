@@ -166,7 +166,7 @@ export function getTournamentQualificationStatus(
         return a.id.localeCompare(b.id);
       });
 
-      const isPoolAllDone = poolQualifMatches.length > 0 && poolQualifMatches.every(m => m.status === 'finished');
+      const isPoolAllDone = poolQualifMatches.length > 0 && poolQualifMatches.every(m => isRealFinishedMatch(m, players));
       if (isFinalLaunched || isPoolAllDone) {
         sortedPool.slice(0, qualPerPool).forEach(p => { p.isSure = true; });
       } else {

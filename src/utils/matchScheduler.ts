@@ -1,5 +1,5 @@
 import { Tournament, Match, Table } from '../types';
-import { isFinalStageMatch } from './bracket';
+import { isFinalStageMatch, isRealFinishedMatch } from './bracket';
 
 export type PlayerScheduleContext = {
   id: string;
@@ -155,7 +155,7 @@ export function computeTournamentScheduleContext(
       if (m.poolName && !playerStats[m.player2Id].poolName) playerStats[m.player2Id].poolName = m.poolName;
     }
 
-    if (m.status === 'finished') {
+    if (isRealFinishedMatch(m, players)) {
       const p1 = playerStats[m.player1Id];
       const p2 = playerStats[m.player2Id];
       const endT = m.endTime || m.startTime || 0;

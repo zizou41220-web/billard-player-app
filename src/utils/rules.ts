@@ -1,4 +1,5 @@
 import { Match, Tournament } from '../types';
+import { isPlayerPrestige } from './handicap';
 
 export interface MatchScoringRules {
   maxSets: number;
@@ -13,14 +14,16 @@ export interface MatchScoringRules {
  * Calcule le handicap maximum admissible pour les qualifications
  */
 export function getMaxAllowedQualifHandicap(qualifNbSets: number, qualifIsWinningSets: boolean): number {
-  return qualifIsWinningSets ? Math.max(0, qualifNbSets - 1) : 3;
+  const maxBySets = Math.max(0, qualifNbSets - 1);
+  return qualifIsWinningSets ? maxBySets : Math.min(3, maxBySets);
 }
 
 /**
  * Calcule le handicap maximum admissible pour les phases finales
  */
 export function getMaxAllowedFinalHandicap(finalNbSets: number, finalIsWinningSets: boolean): number {
-  return finalIsWinningSets ? Math.max(0, finalNbSets - 1) : 3;
+  const maxBySets = Math.max(0, finalNbSets - 1);
+  return finalIsWinningSets ? maxBySets : Math.min(3, maxBySets);
 }
 
 /**
@@ -92,20 +95,18 @@ export function getPhaseRules(settings?: any | null, stage?: string): { isWinnin
  */
 export function getMaxAllowedHandicap(
   qualifNbSets: number,
-  qualifIsWinningSets: boolean,
+  _qualifIsWinningSets: boolean,
   finalNbSets: number,
-  finalIsWinningSets: boolean,
+  _finalIsWinningSets: boolean,
   isDirectKo: boolean = false
 ): number {
   let maxAllowed = 3;
 
-  if (!isDirectKo && qualifIsWinningSets) {
+  if (!isDirectKo) {
     maxAllowed = Math.min(maxAllowed, Math.max(0, qualifNbSets - 1));
   }
 
-  if (finalIsWinningSets) {
-    maxAllowed = Math.min(maxAllowed, Math.max(0, finalNbSets - 1));
-  }
+  maxAllowed = Math.min(maxAllowed, Math.max(0, finalNbSets - 1));
 
   return maxAllowed;
 }
@@ -122,8 +123,8 @@ export function resolveDuelTargetSets(
   stage?: string
 ): number {
   if (!settings) return 1;
-  const isP1Prestige = level1 === 'Prestige';
-  const isP2Prestige = level2 === 'Prestige';
+  const isP1Prestige = isPlayerPrestige(level1);
+  const isP2Prestige = isPlayerPrestige(level2);
 
   const isGrandFinal = stage === 'final' || (typeof stage === 'string' && stage.includes('_final_') && !stage.includes('_third_place_'));
   const isThirdPlace = stage === 'third_place' || (typeof stage === 'string' && stage.includes('_third_place_'));
@@ -188,7 +189,7 @@ export function getMatchScoringRules(
   const stage = match.stage || (match.id.includes('_third_place_') ? 'third_place' : (match.id.includes('_final_') ? 'final' : undefined));
   const isGrandFinal = stage === 'final';
   const isThirdPlace = stage === 'third_place';
-  const isFinal = isGrandFinal || isThirdPlace || match.stage === 'quarter' || match.stage === 'semi' || (match.bracketRound !== undefined);
+  const isFinal = isGrandFinal || isThirdPlace || match.stage === 'quarter' || match.stage === 'semi' || match.stage === 'round_of_16' || match.stage === 'round_of_32' || match.stage === 'round_of_64' || match.stage === 'round_of_128' || Boolean(match.bracketType) || (match.bracketRound !== undefined);
   const settings = tournament?.settings;
 
   let maxSets = match.targetSets || 0;
@@ -250,7 +251,7 @@ export function resolveMatchDurationMinutes(
   const stage = match.stage || (match.id.includes('_third_place_') ? 'third_place' : (match.id.includes('_final_') ? 'final' : undefined));
   const isGrandFinal = stage === 'final';
   const isThirdPlace = stage === 'third_place';
-  const isFinal = isGrandFinal || isThirdPlace || match.stage === 'quarter' || match.stage === 'semi' || (match.bracketRound !== undefined);
+  const isFinal = isGrandFinal || isThirdPlace || match.stage === 'quarter' || match.stage === 'semi' || match.stage === 'round_of_16' || match.stage === 'round_of_32' || match.stage === 'round_of_64' || match.stage === 'round_of_128' || Boolean(match.bracketType) || (match.bracketRound !== undefined);
 
   if (isGrandFinal && settings.grandFinalCustom && settings.grandFinalMatchDurationMinutes !== undefined) {
     return Math.max(0, settings.grandFinalMatchDurationMinutes);

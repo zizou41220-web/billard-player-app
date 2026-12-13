@@ -253,9 +253,9 @@ export function buildBracketMatches(params: {
     } else if (p1Id && p2Id) {
       // Vrai match entre 2 joueurs
       const matchStage = currentMatch.stage;
-      const { isWinningSets: matchWinning, handicap: matchH } = getPhaseRules(tournamentSettings || { finalNbSets, finalIsWinningSets, finalHandicapAmateurSets: handicapAmateurSets }, matchStage);
+      const { handicap: matchH } = getPhaseRules(tournamentSettings || { finalNbSets, finalIsWinningSets, finalHandicapAmateurSets: handicapAmateurSets }, matchStage);
       const targetSets = resolveDuelTargetSets(players[p1Id]?.level, players[p2Id]?.level, tournamentSettings || { finalNbSets }, true, matchStage);
-      const duelMaxH = matchWinning ? Math.max(0, targetSets - 1) : undefined;
+      const duelMaxH = Math.max(0, targetSets - 1);
       const { h1, h2 } = getMatchHandicap(
         players[p1Id]?.level,
         players[p2Id]?.level,
@@ -290,9 +290,9 @@ export function buildBracketMatches(params: {
       const m = newMatches[matchId];
       if (m.player1Id && m.player2Id && m.status === 'pending') {
         const matchStage = m.stage;
-        const { isWinningSets: matchWinning, handicap: matchH } = getPhaseRules(tournamentSettings || { finalNbSets, finalIsWinningSets, finalHandicapAmateurSets: handicapAmateurSets }, matchStage);
+        const { handicap: matchH } = getPhaseRules(tournamentSettings || { finalNbSets, finalIsWinningSets, finalHandicapAmateurSets: handicapAmateurSets }, matchStage);
         const targetSets = resolveDuelTargetSets(players[m.player1Id]?.level, players[m.player2Id]?.level, tournamentSettings || { finalNbSets }, true, matchStage);
-        const duelMaxH = matchWinning ? Math.max(0, targetSets - 1) : undefined;
+        const duelMaxH = Math.max(0, targetSets - 1);
         const { h1, h2 } = getMatchHandicap(
           players[m.player1Id]?.level,
           players[m.player2Id]?.level,

@@ -19,7 +19,8 @@ import { supabase } from './supabase';
 
 interface AppState {
   currentClub: Club;
-  currentUser: string; // The ID of the connected player
+  currentUser: string; // The ID of the connected player (persisted per club in localStorage, '' if unset)
+  isAdminActive: boolean; // True only when this device is actively running the Admin view
   players: Record<string, Player>;
   tables: Record<string, Table>;
   matches: Record<string, Match>;
@@ -28,6 +29,8 @@ interface AppState {
 
   // Actions
   setClub: (club: Partial<Club>) => void;
+  setCurrentUser: (playerId: string) => void;
+  setAdminActive: (active: boolean) => void;
   addPlayer: (name: string, level: PlayerLevel, photoUrl?: string, clubName?: string, clubLogoUrl?: string) => string;
   updatePlayer: (id: string, name: string, level: PlayerLevel, photoUrl?: string, clubName?: string, clubLogoUrl?: string) => void;
   deletePlayer: (id: string) => void;
@@ -70,11 +73,65 @@ interface AppState {
 import { defaultClubLogo, getClubLogoUrl } from './utils/logo';
 import { generateFigurineSvg, isCustomPlayerPhoto } from './utils/avatar';
 
+export const CLUB_ID_REGEX = /^[a-z0-9_-]{2,32}$/i;
+
+export const sanitizeClubId = (raw?: string | null): string => {
+  if (!raw) return 'bc41';
+  const trimmed = raw.trim();
+  return CLUB_ID_REGEX.test(trimmed) ? trimmed : 'bc41';
+};
+
+let clubColumnAvailable = false;
+export const setClubColumnAvailable = (available: boolean) => {
+  clubColumnAvailable = available;
+};
+export const isClubColumnAvailable = () => clubColumnAvailable;
+
+const getSavedCurrentUser = (clubId: string): string => {
+  if (typeof window === 'undefined') return '';
+  try {
+    return localStorage.getItem(`mcb_current_user_${clubId}`) || '';
+  } catch {
+    return '';
+  }
+};
+
+const shuffleArray = <T,>(items: T[]): T[] => {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+};
+
+const logSupabaseError = (context: string) => ({ error }: { error: unknown }) => {
+  if (error) console.warn(`[Supabase] ${context}:`, error);
+};
+
+const deleteMatchesByIdsInDB = (ids: string[], clubId?: string) => {
+  if (ids.length === 0) return;
+  let q = supabase.from('tournoi2_matches').delete().in('id', ids);
+  if (clubColumnAvailable && clubId) {
+    q = q.eq('club_id', clubId);
+  }
+  q.then(logSupabaseError('delete matches'));
+};
+
+const deleteMatchByIdInDB = (id: string, clubId?: string) => {
+  let q = supabase.from('tournoi2_matches').delete().eq('id', id);
+  if (clubColumnAvailable && clubId) {
+    q = q.eq('club_id', clubId);
+  }
+  q.then(logSupabaseError(`delete match ${id}`));
+};
+
 const getInitialClub = (): Club => {
   if (typeof window !== 'undefined') {
     const params = new URLSearchParams(window.location.search);
-    const clubParam = params.get('club');
-    if (clubParam) {
+    const rawClubParam = params.get('club');
+    if (rawClubParam) {
+      const clubParam = sanitizeClubId(rawClubParam);
       const savedName = localStorage.getItem(`mb_club_name_${clubParam}`);
       return {
         id: clubParam,
@@ -82,8 +139,9 @@ const getInitialClub = (): Club => {
         logoUrl: getClubLogoUrl(localStorage.getItem(`mb_club_logo_${clubParam}`))
       };
     }
-    const savedId = localStorage.getItem('mb_current_club_id');
-    if (savedId) {
+    const rawSavedId = localStorage.getItem('mb_current_club_id');
+    if (rawSavedId) {
+      const savedId = sanitizeClubId(rawSavedId);
       return {
         id: savedId,
         name: localStorage.getItem(`mb_club_name_${savedId}`) || (savedId === 'bc41' ? 'Billard Club 41' : `Club ${savedId.toUpperCase()}`),
@@ -105,7 +163,9 @@ export const getClubCachedState = (clubId: string) => {
       if (raw) {
         const parsed = JSON.parse(raw);
         const cleanPath = window.location.pathname.replace(/\/index\.html$/, '').replace(/\/+$/, '');
-        const base = window.location.hostname === 'localhost' ? __LAN_URL__.replace(/\/+$/, '') : `${window.location.origin}${cleanPath}`;
+        const base = (window.location.hostname === 'localhost' && __LAN_URL__)
+          ? __LAN_URL__.replace(/\/+$/, '')
+          : `${window.location.origin}${cleanPath}`;
         const fixUrl = (u?: string) => {
           if (!u) return undefined;
           const idx = u.indexOf('?overlay=');
@@ -157,30 +217,58 @@ export const healAndAdvanceBracketMatches = (
   matches: Record<string, Match>,
   tournaments: Record<string, Tournament>,
   players: Record<string, Player> = {}
-): { matches: Record<string, Match>; updated: boolean } => {
+): { matches: Record<string, Match>; tournaments: Record<string, Tournament>; updated: boolean; tournamentsUpdated: boolean } => {
   let updated = false;
+  let tournamentsUpdated = false;
   const newMatches = { ...matches };
+  const newTournaments = { ...tournaments };
 
-  const finalStageTournaments = Object.values(tournaments).filter(
+  const removeMatchIdFromTour = (tourId: string, matchId: string) => {
+    const t = newTournaments[tourId];
+    if (!t || !t.matches || !t.matches.includes(matchId)) return;
+    newTournaments[tourId] = {
+      ...t,
+      matches: t.matches.filter(id => id !== matchId)
+    };
+    tournamentsUpdated = true;
+  };
+
+  const appendMatchIdToTour = (tourId: string, matchId: string) => {
+    const t = newTournaments[tourId];
+    if (!t) return;
+    const currentList = t.matches || [];
+    if (currentList.includes(matchId)) return;
+    newTournaments[tourId] = {
+      ...t,
+      matches: [...currentList, matchId]
+    };
+    tournamentsUpdated = true;
+  };
+
+  const finalStageTournaments = Object.values(newTournaments).filter(
     t => t && (t.finalStageLaunched || t.settings?.finalStageLaunched || t.status === 'ongoing')
   );
 
-  for (const tour of finalStageTournaments) {
+  for (const initialTour of finalStageTournaments) {
+    if (initialTour.format === 'double_ko_bracket') continue;
+    const getTour = () => newTournaments[initialTour.id] || initialTour;
     const tourMatches = Object.values(newMatches).filter(m => {
       if (!m) return false;
-      if (tour.matches && tour.matches.length > 0) {
-        return tour.matches.includes(m.id);
+      const curTour = getTour();
+      if (curTour.matches && curTour.matches.length > 0) {
+        return curTour.matches.includes(m.id);
       }
-      return m.tournamentId === tour.id;
+      return m.tournamentId === curTour.id;
     });
     if (tourMatches.length === 0) continue;
 
     // 0. Dédupliquer les finales orphelines ou en doublon
     const allFinals = tourMatches.filter(m => (m.stage === 'final' || m.id.includes('_final_')) && !m.id.includes('_third_place_'));
     if (allFinals.length > 1) {
+      const curTour = getTour();
       allFinals.sort((a, b) => {
-        const aInTour = tour.matches?.includes(a.id) ? 1 : 0;
-        const bInTour = tour.matches?.includes(b.id) ? 1 : 0;
+        const aInTour = curTour.matches?.includes(a.id) ? 1 : 0;
+        const bInTour = curTour.matches?.includes(b.id) ? 1 : 0;
         if (aInTour !== bInTour) return bInTour - aInTour;
         if (a.status !== b.status) {
           if (a.status === 'playing' || a.status === 'finished') return -1;
@@ -192,21 +280,20 @@ export const healAndAdvanceBracketMatches = (
       for (let i = 1; i < allFinals.length; i++) {
         dupFinalIds.push(allFinals[i].id);
         delete newMatches[allFinals[i].id];
-        if (tour.matches) {
-          tour.matches = tour.matches.filter(id => id !== allFinals[i].id);
-        }
+        removeMatchIdFromTour(curTour.id, allFinals[i].id);
         updated = true;
       }
       if (dupFinalIds.length > 0) {
-        supabase.from('tournoi2_matches').delete().in('id', dupFinalIds).then();
+        deleteMatchesByIdsInDB(dupFinalIds, curTour.clubId);
       }
     }
 
     const allThirdPlaces = tourMatches.filter(m => m.stage === 'third_place' || m.id.includes('_third_place_'));
     if (allThirdPlaces.length > 1) {
+      const curTour = getTour();
       allThirdPlaces.sort((a, b) => {
-        const aInTour = tour.matches?.includes(a.id) ? 1 : 0;
-        const bInTour = tour.matches?.includes(b.id) ? 1 : 0;
+        const aInTour = curTour.matches?.includes(a.id) ? 1 : 0;
+        const bInTour = curTour.matches?.includes(b.id) ? 1 : 0;
         if (aInTour !== bInTour) return bInTour - aInTour;
         if (a.status !== b.status) {
           if (a.status === 'playing' || a.status === 'finished') return -1;
@@ -218,15 +305,15 @@ export const healAndAdvanceBracketMatches = (
       for (let i = 1; i < allThirdPlaces.length; i++) {
         dupThirdIds.push(allThirdPlaces[i].id);
         delete newMatches[allThirdPlaces[i].id];
-        if (tour.matches) {
-          tour.matches = tour.matches.filter(id => id !== allThirdPlaces[i].id);
-        }
+        removeMatchIdFromTour(curTour.id, allThirdPlaces[i].id);
         updated = true;
       }
       if (dupThirdIds.length > 0) {
-        supabase.from('tournoi2_matches').delete().in('id', dupThirdIds).then();
+        deleteMatchesByIdsInDB(dupThirdIds, curTour.clubId);
       }
     }
+
+    const tour = getTour();
 
     const quarters = tourMatches
       .filter(m => m.stage === 'quarter' || m.id.includes('_quarter_'))
@@ -259,11 +346,11 @@ export const healAndAdvanceBracketMatches = (
         const p1 = qWinners[0] || semi1.player1Id;
         const p2 = qWinners[1] || semi1.player2Id;
         if (p1 !== semi1.player1Id || p2 !== semi1.player2Id) {
-          const { isWinningSets: matchWinning, handicap: finalH } = getPhaseRules(tour.settings, 'semi');
+          const { handicap: finalH } = getPhaseRules(tour.settings, 'semi');
           const p1Level = players[p1]?.level;
           const p2Level = players[p2]?.level;
           const targetSets = resolveDuelTargetSets(p1Level, p2Level, tour.settings, true, 'semi');
-          const maxH = matchWinning ? Math.max(0, targetSets - 1) : undefined;
+          const maxH = Math.max(0, targetSets - 1);
           const { h1, h2 } = getMatchHandicap(p1Level, p2Level, finalH, maxH);
           newMatches[semi1.id] = {
             ...semi1,
@@ -283,11 +370,11 @@ export const healAndAdvanceBracketMatches = (
         const p1 = qWinners[2] || semi2.player1Id;
         const p2 = qWinners[3] || semi2.player2Id;
         if (p1 !== semi2.player1Id || p2 !== semi2.player2Id) {
-          const { isWinningSets: matchWinning, handicap: finalH } = getPhaseRules(tour.settings, 'semi');
+          const { handicap: finalH } = getPhaseRules(tour.settings, 'semi');
           const p1Level = players[p1]?.level;
           const p2Level = players[p2]?.level;
           const targetSets = resolveDuelTargetSets(p1Level, p2Level, tour.settings, true, 'semi');
-          const maxH = matchWinning ? Math.max(0, targetSets - 1) : undefined;
+          const maxH = Math.max(0, targetSets - 1);
           const { h1, h2 } = getMatchHandicap(p1Level, p2Level, finalH, maxH);
           newMatches[semi2.id] = {
             ...semi2,
@@ -339,9 +426,7 @@ export const healAndAdvanceBracketMatches = (
           bracketPosition: 0
         };
         newMatches[finalId] = targetFinal;
-        if (tour.matches && !tour.matches.includes(finalId)) {
-          tour.matches.push(finalId);
-        }
+        appendMatchIdToTour(tour.id, finalId);
         updated = true;
       }
 
@@ -349,11 +434,11 @@ export const healAndAdvanceBracketMatches = (
         const p1 = s1Winner || targetFinal.player1Id;
         const p2 = s2Winner || targetFinal.player2Id;
         if (p1 !== targetFinal.player1Id || p2 !== targetFinal.player2Id) {
-          const { isWinningSets: matchWinning, handicap: finalH } = getPhaseRules(tour.settings, 'final');
+          const { handicap: finalH } = getPhaseRules(tour.settings, 'final');
           const p1Level = players[p1]?.level;
           const p2Level = players[p2]?.level;
           const targetSets = resolveDuelTargetSets(p1Level, p2Level, tour.settings, true, 'final');
-          const maxH = matchWinning ? Math.max(0, targetSets - 1) : undefined;
+          const maxH = Math.max(0, targetSets - 1);
           const { h1, h2 } = getMatchHandicap(p1Level, p2Level, finalH, maxH);
           newMatches[targetFinal.id] = {
             ...targetFinal,
@@ -394,9 +479,7 @@ export const healAndAdvanceBracketMatches = (
           bracketPosition: 1
         };
         newMatches[tpId] = targetThirdPlace;
-        if (tour.matches && !tour.matches.includes(tpId)) {
-          tour.matches.push(tpId);
-        }
+        appendMatchIdToTour(tour.id, tpId);
         updated = true;
       }
 
@@ -404,11 +487,11 @@ export const healAndAdvanceBracketMatches = (
         const p1 = s1Loser || targetThirdPlace.player1Id;
         const p2 = s2Loser || targetThirdPlace.player2Id;
         if (p1 !== targetThirdPlace.player1Id || p2 !== targetThirdPlace.player2Id) {
-          const { isWinningSets: matchWinning, handicap: finalH } = getPhaseRules(tour.settings, 'third_place');
+          const { handicap: finalH } = getPhaseRules(tour.settings, 'third_place');
           const p1Level = players[p1]?.level;
           const p2Level = players[p2]?.level;
           const targetSets = resolveDuelTargetSets(p1Level, p2Level, tour.settings, true, 'third_place');
-          const maxH = matchWinning ? Math.max(0, targetSets - 1) : undefined;
+          const maxH = Math.max(0, targetSets - 1);
           const { h1, h2 } = getMatchHandicap(p1Level, p2Level, finalH, maxH);
           newMatches[targetThirdPlace.id] = {
             ...targetThirdPlace,
@@ -426,7 +509,12 @@ export const healAndAdvanceBracketMatches = (
     }
   }
 
-  return { matches: newMatches, updated };
+  return {
+    matches: updated ? newMatches : matches,
+    tournaments: tournamentsUpdated ? newTournaments : tournaments,
+    updated,
+    tournamentsUpdated
+  };
 };
 
 export const dispatchTournamentMatches = (
@@ -435,7 +523,7 @@ export const dispatchTournamentMatches = (
   tournaments: Record<string, Tournament>,
   tournamentId?: string,
   players: Record<string, Player> = {}
-): { tables: Record<string, Table>; matches: Record<string, Match> } => {
+): { tables: Record<string, Table>; matches: Record<string, Match>; tournaments: Record<string, Tournament> } => {
   const newTables = { ...tables };
   const newMatches = { ...matches };
 
@@ -444,8 +532,12 @@ export const dispatchTournamentMatches = (
   // =========================================================================
   const bracketHealing = healAndAdvanceBracketMatches(newMatches, tournaments, players);
   if (bracketHealing.updated) {
+    Object.keys(newMatches).forEach(k => {
+      if (!(k in bracketHealing.matches)) delete newMatches[k];
+    });
     Object.assign(newMatches, bracketHealing.matches);
   }
+  const workingTournaments = bracketHealing.tournaments;
 
   // =========================================================================
   // 1. AUTO-HEALING & SANITIZATION OF STALE / DUPLICATE TABLE ASSIGNMENTS
@@ -461,7 +553,7 @@ export const dispatchTournamentMatches = (
   Object.keys(newMatches).forEach(mId => {
     const m = newMatches[mId];
     if (m && m.tournamentId && m.tableId) {
-      const tour = tournaments[m.tournamentId];
+      const tour = workingTournaments[m.tournamentId];
       const isFinalStageActive = Boolean(tour?.finalStageLaunched || tour?.settings?.finalStageLaunched);
       if (isFinalStageActive && !isFinalStageMatch(m)) {
         newMatches[mId] = {
@@ -479,7 +571,7 @@ export const dispatchTournamentMatches = (
     if (table.currentMatchId) {
       const curM = newMatches[table.currentMatchId];
       if (curM && curM.tournamentId) {
-        const tour = tournaments[curM.tournamentId];
+        const tour = workingTournaments[curM.tournamentId];
         const isFinalStageActive = Boolean(tour?.finalStageLaunched || tour?.settings?.finalStageLaunched);
         if (isFinalStageActive && !isFinalStageMatch(curM)) {
           newTables[tId] = { ...table, status: 'free', currentMatchId: undefined };
@@ -559,7 +651,7 @@ export const dispatchTournamentMatches = (
     if (
       m &&
       m.tournamentId &&
-      tournaments[m.tournamentId]?.status === 'ongoing' &&
+      workingTournaments[m.tournamentId]?.status === 'ongoing' &&
       m.status === 'playing' &&
       (!m.tableId || !newTables[m.tableId]) &&
       !tablePointedMatchIds.has(m.id)
@@ -572,8 +664,8 @@ export const dispatchTournamentMatches = (
   // 2. DISPATCH READY MATCHES TO FREE TABLES
   // =========================================================================
   const targetTournaments = tournamentId
-    ? [tournaments[tournamentId]].filter(Boolean)
-    : Object.values(tournaments).filter(t => t && t.status === 'ongoing');
+    ? [workingTournaments[tournamentId]].filter(Boolean)
+    : Object.values(workingTournaments).filter(t => t && t.status === 'ongoing');
 
   for (const tournament of targetTournaments) {
     if (!tournament.settings?.tableIds || tournament.settings.tableIds.length === 0) continue;
@@ -677,7 +769,18 @@ export const dispatchTournamentMatches = (
     }
   }
 
-  return { tables: newTables, matches: newMatches };
+  const tablesChanged =
+    Object.keys(newTables).length !== Object.keys(tables).length ||
+    Object.keys(newTables).some(k => newTables[k] !== tables[k]);
+  const matchesChanged =
+    Object.keys(newMatches).length !== Object.keys(matches).length ||
+    Object.keys(newMatches).some(k => newMatches[k] !== matches[k]);
+
+  return {
+    tables: tablesChanged ? newTables : tables,
+    matches: matchesChanged ? newMatches : matches,
+    tournaments: bracketHealing.tournamentsUpdated ? workingTournaments : tournaments
+  };
 };
 
 const initialClub = getInitialClub();
@@ -685,16 +788,37 @@ const initialCache = getClubCachedState(initialClub.id);
 
 export const useStore = create<AppState>((set, get) => ({
   currentClub: initialClub,
-  currentUser: 'p1',
+  currentUser: getSavedCurrentUser(initialClub.id),
+  isAdminActive: false,
   players: initialCache.players,
   tables: initialCache.tables,
   matches: initialCache.matches,
   tournaments: initialCache.tournaments,
   activeMatchId: null,
 
+  setCurrentUser: (playerId) => {
+    const clubId = get().currentClub.id;
+    const cleanId = playerId || '';
+    if (typeof window !== 'undefined') {
+      try {
+        if (cleanId) {
+          localStorage.setItem(`mcb_current_user_${clubId}`, cleanId);
+        } else {
+          localStorage.removeItem(`mcb_current_user_${clubId}`);
+        }
+      } catch {}
+    }
+    set({ currentUser: cleanId });
+  },
+
+  setAdminActive: (active) => {
+    set({ isAdminActive: Boolean(active) });
+  },
+
   setClub: (updated) => {
     set((state) => {
-      const nextClub = { ...state.currentClub, ...updated };
+      const sanitizedId = updated.id !== undefined ? sanitizeClubId(updated.id) : state.currentClub.id;
+      const nextClub = { ...state.currentClub, ...updated, id: sanitizedId };
       const clubChanged = nextClub.id !== state.currentClub.id;
       if (typeof window !== 'undefined') {
         localStorage.setItem('mb_current_club_id', nextClub.id);
@@ -712,6 +836,8 @@ export const useStore = create<AppState>((set, get) => ({
         const nextCache = getClubCachedState(nextClub.id);
         return {
           currentClub: nextClub,
+          currentUser: getSavedCurrentUser(nextClub.id),
+          activeMatchId: null,
           players: nextCache.players,
           tables: nextCache.tables,
           matches: nextCache.matches,
@@ -864,7 +990,12 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   deletePlayer: (id) => {
-    supabase.from('tournoi2_players').delete().eq('id', id).then();
+    const clubId = get().currentClub.id;
+    let q = supabase.from('tournoi2_players').delete().eq('id', id);
+    if (clubColumnAvailable && clubId) {
+      q = q.eq('club_id', clubId);
+    }
+    q.then(logSupabaseError(`delete player ${id}`));
     set((state) => {
       const newPlayers = { ...state.players };
       delete newPlayers[id];
@@ -1014,8 +1145,8 @@ export const useStore = create<AppState>((set, get) => ({
             poolsDistribution[pName] = [];
           }
 
-          // Répartition aléatoire et équilibrée
-          const shuffled = [...participants].sort(() => 0.5 - Math.random());
+          // Répartition aléatoire et équilibrée (Fisher-Yates)
+          const shuffled = shuffleArray(participants);
           shuffled.forEach((pId, idx) => {
             const pIdx = idx % nbPoules;
             const pName = `Poule ${poolLetters[pIdx] || (pIdx + 1)}`;
@@ -1034,7 +1165,7 @@ export const useStore = create<AppState>((set, get) => ({
               const p1 = playersState[pList[i]];
               const p2 = playersState[pList[j]];
               const targetSets = resolveDuelTargetSets(p1?.level, p2?.level, cleanSettings, false);
-              const maxQualifHandicap = (cleanSettings.qualifIsWinningSets ?? true) ? Math.max(0, targetSets - 1) : undefined;
+              const maxQualifHandicap = Math.max(0, targetSets - 1);
               const { h1, h2 } = getMatchHandicap(p1?.level, p2?.level, cleanQualifHandicap, maxQualifHandicap);
 
               newMatches[matchId] = {
@@ -1058,10 +1189,11 @@ export const useStore = create<AppState>((set, get) => ({
             }
           }
         });
-        matchIds.sort(() => 0.5 - Math.random());
+        const shuffledIds = shuffleArray(matchIds);
+        matchIds.splice(0, matchIds.length, ...shuffledIds);
       } else {
         cleanSettings.qualifNbPoules = 1;
-        const shuffled = [...participants].sort(() => 0.5 - Math.random());
+        const shuffled = shuffleArray(participants);
 
         for (let i = 0; i < shuffled.length; i++) {
           for (let j = i + 1; j < shuffled.length; j++) {
@@ -1069,7 +1201,7 @@ export const useStore = create<AppState>((set, get) => ({
             const p1 = playersState[shuffled[i]];
             const p2 = playersState[shuffled[j]];
             const targetSets = resolveDuelTargetSets(p1?.level, p2?.level, cleanSettings, false);
-            const maxQualifHandicap = (cleanSettings.qualifIsWinningSets ?? true) ? Math.max(0, targetSets - 1) : undefined;
+            const maxQualifHandicap = Math.max(0, targetSets - 1);
             const { h1, h2 } = getMatchHandicap(p1?.level, p2?.level, cleanQualifHandicap, maxQualifHandicap);
 
             newMatches[matchId] = {
@@ -1090,8 +1222,9 @@ export const useStore = create<AppState>((set, get) => ({
             matchIds.push(matchId);
           }
         }
-        // Shuffle the matches so the initial queue isn't completely sequential for one player
-        matchIds.sort(() => 0.5 - Math.random());
+        // Shuffle the matches so the initial queue isn't completely sequential for one player (Fisher-Yates)
+        const shuffledIds = shuffleArray(matchIds);
+        matchIds.splice(0, matchIds.length, ...shuffledIds);
       }
     }
 
@@ -1140,7 +1273,7 @@ export const useStore = create<AppState>((set, get) => ({
       });
 
       // 4. Dispatch new matches onto clean tables
-      const { tables: dispatchedTables, matches: dispatchedMatches } = dispatchTournamentMatches(
+      const { tables: dispatchedTables, matches: dispatchedMatches, tournaments: dispatchedTournaments } = dispatchTournamentMatches(
         clearedTables,
         allMatches,
         allTournaments,
@@ -1151,7 +1284,7 @@ export const useStore = create<AppState>((set, get) => ({
       return {
         tables: dispatchedTables,
         matches: dispatchedMatches,
-        tournaments: allTournaments
+        tournaments: dispatchedTournaments
       };
     });
   },
@@ -1179,8 +1312,8 @@ export const useStore = create<AppState>((set, get) => ({
         end_time: null,
         winner_id: null,
         tournament_id: match.tournamentId || null,
-        club_id: match.clubId || state.currentClub.id
-      }).then();
+        ...(clubColumnAvailable ? { club_id: match.clubId || state.currentClub.id } : {})
+      }).then(logSupabaseError(`start match ${matchId}`));
 
       if (state.tables[effectiveTableId]) {
         supabase.from('tournoi2_tables').upsert({
@@ -1191,8 +1324,8 @@ export const useStore = create<AppState>((set, get) => ({
           current_match_id: matchId,
           x: state.tables[effectiveTableId]?.x || null,
           y: state.tables[effectiveTableId]?.y || null,
-          club_id: state.tables[effectiveTableId]?.clubId || state.currentClub.id
-        }).then();
+          ...(clubColumnAvailable ? { club_id: state.tables[effectiveTableId]?.clubId || state.currentClub.id } : {})
+        }).then(logSupabaseError(`start match table ${effectiveTableId}`));
       }
       
       return {
@@ -1254,8 +1387,8 @@ export const useStore = create<AppState>((set, get) => ({
       end_time: updatedM.endTime || null,
       winner_id: updatedM.winnerId || null,
       tournament_id: updatedM.tournamentId || null,
-      club_id: updatedM.clubId || currentClub.id
-    }).then();
+      ...(clubColumnAvailable ? { club_id: updatedM.clubId || currentClub.id } : {})
+    }).then(logSupabaseError(`updateScore ${updatedM.id}`));
 
     set((state) => ({
       matches: {
@@ -1316,8 +1449,14 @@ export const useStore = create<AppState>((set, get) => ({
         if (isPlayerBusyOnOtherTable(repMatch.player1Id) || isPlayerBusyOnOtherTable(repMatch.player2Id)) {
           // Cannot replace with this match because player is on another table. Fall back to auto-rotation
           newTables[tableId] = { ...newTables[tableId], status: 'free', currentMatchId: undefined };
-          const { tables: dTables, matches: dMatches } = dispatchTournamentMatches(newTables, newMatches, newTournaments, match.tournamentId);
-          return { tables: dTables, matches: dMatches, tournaments: newTournaments };
+          const { tables: dTables, matches: dMatches, tournaments: dTournaments } = dispatchTournamentMatches(
+            newTables,
+            newMatches,
+            newTournaments,
+            match.tournamentId,
+            state.players
+          );
+          return { tables: dTables, matches: dMatches, tournaments: dTournaments };
         }
 
         // If replacement match had another table, free it
@@ -1346,14 +1485,15 @@ export const useStore = create<AppState>((set, get) => ({
 
       // 4. CASE B: Automatic rotation (no replacement selected)
       newTables[tableId] = { ...newTables[tableId], status: 'free', currentMatchId: undefined };
-      const { tables: dispatchedTables, matches: dispatchedMatches } = dispatchTournamentMatches(
+      const { tables: dispatchedTables, matches: dispatchedMatches, tournaments: dispatchedTournaments } = dispatchTournamentMatches(
         newTables,
         newMatches,
         newTournaments,
-        match.tournamentId
+        match.tournamentId,
+        state.players
       );
 
-      return { matches: dispatchedMatches, tables: dispatchedTables, tournaments: newTournaments };
+      return { matches: dispatchedMatches, tables: dispatchedTables, tournaments: dispatchedTournaments };
     });
   },
 
@@ -1442,11 +1582,11 @@ export const useStore = create<AppState>((set, get) => ({
         if (nextM.player1Id && nextM.player2Id && nextM.status === 'pending') {
           const tour = match.tournamentId ? state.tournaments[match.tournamentId] : null;
           const nextStage = nextM.stage || (nextM.id.includes('_final_') ? 'final' : undefined);
-          const { isWinningSets: matchWinning, handicap: finalH } = getPhaseRules(tour?.settings, nextStage);
+          const { handicap: finalH } = getPhaseRules(tour?.settings, nextStage);
           const p1Level = state.players[nextM.player1Id]?.level;
           const p2Level = state.players[nextM.player2Id]?.level;
           const targetSets = resolveDuelTargetSets(p1Level, p2Level, tour?.settings, true, nextStage);
-          const maxH = matchWinning ? Math.max(0, targetSets - 1) : undefined;
+          const maxH = Math.max(0, targetSets - 1);
           const { h1, h2 } = getMatchHandicap(
             p1Level,
             p2Level,
@@ -1466,8 +1606,13 @@ export const useStore = create<AppState>((set, get) => ({
         newMatches[match.nextMatchId] = nextM;
       }
 
-      // Progression du perdant vers la Petite Finale si présente
-      if (match.stage === 'semi' && match.tournamentId) {
+      // Progression du perdant vers la Petite Finale si présente (hors Double KO)
+      if (
+        match.stage === 'semi' &&
+        match.tournamentId &&
+        !match.bracketType &&
+        state.tournaments[match.tournamentId]?.format !== 'double_ko_bracket'
+      ) {
         const loserId = (newWinnerId === match.player1Id) ? match.player2Id : match.player1Id;
         const tourMatches = Object.values(newMatches).filter(m => m.tournamentId === match.tournamentId);
         const thirdPlaceMatch = tourMatches.find(m => m.stage === 'third_place' || m.id.includes('_third_place_'));
@@ -1480,11 +1625,11 @@ export const useStore = create<AppState>((set, get) => ({
           }
           if (tpM.player1Id && tpM.player2Id && tpM.status === 'pending') {
             const tour = state.tournaments[match.tournamentId];
-            const { isWinningSets: matchWinning, handicap: finalH } = getPhaseRules(tour?.settings, 'third_place');
+            const { handicap: finalH } = getPhaseRules(tour?.settings, 'third_place');
             const p1Level = state.players[tpM.player1Id]?.level;
             const p2Level = state.players[tpM.player2Id]?.level;
             const targetSets = resolveDuelTargetSets(p1Level, p2Level, tour?.settings, true, 'third_place');
-            const maxH = matchWinning ? Math.max(0, targetSets - 1) : undefined;
+            const maxH = Math.max(0, targetSets - 1);
             const { h1, h2 } = getMatchHandicap(
               p1Level,
               p2Level,
@@ -1524,11 +1669,11 @@ export const useStore = create<AppState>((set, get) => ({
 
         if (loserM.player1Id && loserM.player2Id && loserM.status === 'pending') {
           const tour = match.tournamentId ? state.tournaments[match.tournamentId] : null;
-          const { isWinningSets: matchWinning, handicap: finalH } = getPhaseRules(tour?.settings, loserM.stage);
+          const { handicap: finalH } = getPhaseRules(tour?.settings, loserM.stage);
           const p1Level = state.players[loserM.player1Id]?.level;
           const p2Level = state.players[loserM.player2Id]?.level;
           const targetSets = resolveDuelTargetSets(p1Level, p2Level, tour?.settings, true, loserM.stage);
-          const maxH = matchWinning ? Math.max(0, targetSets - 1) : undefined;
+          const maxH = Math.max(0, targetSets - 1);
           const { h1, h2 } = getMatchHandicap(p1Level, p2Level, finalH, maxH);
           loserM = {
             ...loserM,
@@ -1542,7 +1687,7 @@ export const useStore = create<AppState>((set, get) => ({
         newMatches[match.loserMatchId] = loserM;
       }
 
-      const { tables: dispatchedTables, matches: dispatchedMatches } = dispatchTournamentMatches(
+      const { tables: dispatchedTables, matches: dispatchedMatches, tournaments: dispatchedTournaments } = dispatchTournamentMatches(
         state.tables,
         newMatches,
         state.tournaments,
@@ -1550,8 +1695,13 @@ export const useStore = create<AppState>((set, get) => ({
         state.players
       );
 
-      const updatedPlayers = computeAllPlayersStats(state.players, dispatchedMatches, state.tournaments);
-      return { matches: dispatchedMatches, tables: dispatchedTables, players: updatedPlayers };
+      const updatedPlayers = computeAllPlayersStats(state.players, dispatchedMatches, dispatchedTournaments);
+      return {
+        matches: dispatchedMatches,
+        tables: dispatchedTables,
+        players: updatedPlayers,
+        ...(dispatchedTournaments !== state.tournaments ? { tournaments: dispatchedTournaments } : {})
+      };
     });
   },
 
@@ -1682,16 +1832,21 @@ export const useStore = create<AppState>((set, get) => ({
         [activeId]: { ...match, status: 'finished', endTime: Date.now(), winnerId, tableId: undefined }
       } as Record<string, Match>;
 
-      // 2. Advance winner to next bracket match if defined or infer next match
+      // 2. Advance winner to next bracket match if defined or infer next match (single elimination only)
       let targetNextId = match.nextMatchId;
-      if (!targetNextId && match.tournamentId) {
+      if (
+        !targetNextId &&
+        match.tournamentId &&
+        !match.bracketType &&
+        state.tournaments[match.tournamentId]?.format !== 'double_ko_bracket'
+      ) {
         const tourMatches = Object.values(newMatches).filter(m => m.tournamentId === match.tournamentId);
         if (match.stage === 'quarter') {
           const semiPos = (match.bracketPosition !== undefined && match.bracketPosition >= 2) ? 1 : 0;
           const semiMatch = tourMatches.find(m => (m.stage === 'semi' || m.id.includes('_semi_')) && m.bracketPosition === semiPos);
           if (semiMatch) targetNextId = semiMatch.id;
         } else if (match.stage === 'semi') {
-          const finalMatch = tourMatches.find(m => m.stage === 'final' || m.id.includes('_final_'));
+          const finalMatch = tourMatches.find(m => (m.stage === 'final' || m.id.includes('_final_')) && !m.id.includes('_third_place_'));
           if (finalMatch) targetNextId = finalMatch.id;
         }
       }
@@ -1716,11 +1871,11 @@ export const useStore = create<AppState>((set, get) => ({
         if (nextM.player1Id && nextM.player2Id && nextM.status === 'pending') {
           const tour = match.tournamentId ? state.tournaments[match.tournamentId] : null;
           const nextStage = nextM.stage || (nextM.id.includes('_final_') ? 'final' : undefined);
-          const { isWinningSets: matchWinning, handicap: finalH } = getPhaseRules(tour?.settings, nextStage);
+          const { handicap: finalH } = getPhaseRules(tour?.settings, nextStage);
           const p1Level = state.players[nextM.player1Id]?.level;
           const p2Level = state.players[nextM.player2Id]?.level;
           const targetSets = resolveDuelTargetSets(p1Level, p2Level, tour?.settings, true, nextStage);
-          const maxH = matchWinning ? Math.max(0, targetSets - 1) : undefined;
+          const maxH = Math.max(0, targetSets - 1);
           const { h1, h2 } = getMatchHandicap(
             p1Level,
             p2Level,
@@ -1740,8 +1895,13 @@ export const useStore = create<AppState>((set, get) => ({
         newMatches[targetNextId] = nextM;
       }
 
-      // 3. Advance loser of semi-final to Petite Finale (match pour la 3eme place) if it exists
-      if (match.stage === 'semi' && match.tournamentId) {
+      // 3. Advance loser of semi-final to Petite Finale (match pour la 3eme place) if it exists (hors Double KO)
+      if (
+        match.stage === 'semi' &&
+        match.tournamentId &&
+        !match.bracketType &&
+        state.tournaments[match.tournamentId]?.format !== 'double_ko_bracket'
+      ) {
         const loserId = (winnerId === match.player1Id) ? match.player2Id : match.player1Id;
         const tourMatches = Object.values(newMatches).filter(m => m.tournamentId === match.tournamentId);
         const thirdPlaceMatch = tourMatches.find(m => m.stage === 'third_place' || m.id.includes('_third_place_'));
@@ -1754,11 +1914,11 @@ export const useStore = create<AppState>((set, get) => ({
           }
           if (tpM.player1Id && tpM.player2Id && tpM.status === 'pending') {
             const tour = state.tournaments[match.tournamentId];
-            const { isWinningSets: matchWinning, handicap: finalH } = getPhaseRules(tour?.settings, 'third_place');
+            const { handicap: finalH } = getPhaseRules(tour?.settings, 'third_place');
             const p1Level = state.players[tpM.player1Id]?.level;
             const p2Level = state.players[tpM.player2Id]?.level;
             const targetSets = resolveDuelTargetSets(p1Level, p2Level, tour?.settings, true, 'third_place');
-            const maxH = matchWinning ? Math.max(0, targetSets - 1) : undefined;
+            const maxH = Math.max(0, targetSets - 1);
             const { h1, h2 } = getMatchHandicap(
               p1Level,
               p2Level,
@@ -1798,11 +1958,11 @@ export const useStore = create<AppState>((set, get) => ({
 
         if (loserM.player1Id && loserM.player2Id && loserM.status === 'pending') {
           const tour = match.tournamentId ? state.tournaments[match.tournamentId] : null;
-          const { isWinningSets: matchWinning, handicap: finalH } = getPhaseRules(tour?.settings, loserM.stage);
+          const { handicap: finalH } = getPhaseRules(tour?.settings, loserM.stage);
           const p1Level = state.players[loserM.player1Id]?.level;
           const p2Level = state.players[loserM.player2Id]?.level;
           const targetSets = resolveDuelTargetSets(p1Level, p2Level, tour?.settings, true, loserM.stage);
-          const maxH = matchWinning ? Math.max(0, targetSets - 1) : undefined;
+          const maxH = Math.max(0, targetSets - 1);
           const { h1, h2 } = getMatchHandicap(p1Level, p2Level, finalH, maxH);
           loserM = {
             ...loserM,
@@ -1828,7 +1988,7 @@ export const useStore = create<AppState>((set, get) => ({
       });
 
       // Auto-assign tournament matches across ALL free tables
-      const { tables: dispatchedTables, matches: dispatchedMatches } = dispatchTournamentMatches(
+      const { tables: dispatchedTables, matches: dispatchedMatches, tournaments: dispatchedTournaments } = dispatchTournamentMatches(
         newTables,
         newMatches,
         state.tournaments,
@@ -1851,10 +2011,8 @@ export const useStore = create<AppState>((set, get) => ({
           end_time: finishedRecord.endTime || Date.now(),
           winner_id: finishedRecord.winnerId || null,
           tournament_id: finishedRecord.tournamentId || null,
-          club_id: finishedRecord.clubId || state.currentClub.id
-        }).then(({ error }) => {
-          if (error) console.error("Supabase direct match finish sync error:", error);
-        });
+          ...(clubColumnAvailable ? { club_id: finishedRecord.clubId || state.currentClub.id } : {})
+        }).then(logSupabaseError(`finishMatch ${finishedRecord.id}`));
       }
 
       if (freedTableId && dispatchedTables[freedTableId]) {
@@ -1867,10 +2025,8 @@ export const useStore = create<AppState>((set, get) => ({
           current_match_id: tbl.currentMatchId || null,
           x: tbl.x || null,
           y: tbl.y || null,
-          club_id: tbl.clubId || state.currentClub.id
-        }).then(({ error }) => {
-          if (error) console.error("Supabase direct table sync error:", error);
-        });
+          ...(clubColumnAvailable ? { club_id: tbl.clubId || state.currentClub.id } : {})
+        }).then(logSupabaseError(`finishMatch table ${tbl.id}`));
       }
 
       const nextAssigned = Object.values(dispatchedMatches).find(m => m.tableId === freedTableId && m.status !== 'finished');
@@ -1887,10 +2043,8 @@ export const useStore = create<AppState>((set, get) => ({
           end_time: null,
           winner_id: null,
           tournament_id: nextAssigned.tournamentId || null,
-          club_id: nextAssigned.clubId || state.currentClub.id
-        }).then(({ error }) => {
-          if (error) console.error("Supabase direct next match sync error:", error);
-        });
+          ...(clubColumnAvailable ? { club_id: nextAssigned.clubId || state.currentClub.id } : {})
+        }).then(logSupabaseError(`finishMatch nextAssigned ${nextAssigned.id}`));
       }
 
       if (targetNextId && dispatchedMatches[targetNextId]) {
@@ -1907,18 +2061,17 @@ export const useStore = create<AppState>((set, get) => ({
           end_time: nextM.endTime || null,
           winner_id: nextM.winnerId || null,
           tournament_id: nextM.tournamentId || null,
-          club_id: nextM.clubId || state.currentClub.id
-        }).then(({ error }) => {
-          if (error) console.error("Supabase direct bracket advance sync error:", error);
-        });
+          ...(clubColumnAvailable ? { club_id: nextM.clubId || state.currentClub.id } : {})
+        }).then(logSupabaseError(`finishMatch bracketAdvance ${nextM.id}`));
       }
 
-      const updatedPlayers = computeAllPlayersStats(state.players, dispatchedMatches, state.tournaments);
+      const updatedPlayers = computeAllPlayersStats(state.players, dispatchedMatches, dispatchedTournaments);
 
       return {
         matches: dispatchedMatches,
         tables: dispatchedTables,
         players: updatedPlayers,
+        ...(dispatchedTournaments !== state.tournaments ? { tournaments: dispatchedTournaments } : {}),
         activeMatchId: state.activeMatchId === activeId ? null : state.activeMatchId
       };
     });
@@ -1950,15 +2103,18 @@ export const useStore = create<AppState>((set, get) => ({
       }
 
       // Auto-dispatch pending matches to newly freed and existing free tables
-      const { tables: dispatchedTables, matches: dispatchedMatches } = dispatchTournamentMatches(
+      const { tables: dispatchedTables, matches: dispatchedMatches, tournaments: dispatchedTournaments } = dispatchTournamentMatches(
         newTables,
         newMatches,
-        state.tournaments
+        state.tournaments,
+        undefined,
+        state.players
       );
 
       return {
         tables: dispatchedTables,
         matches: dispatchedMatches,
+        ...(dispatchedTournaments !== state.tournaments ? { tournaments: dispatchedTournaments } : {}),
         activeMatchId: (state.activeMatchId === table.currentMatchId) ? null : state.activeMatchId
       };
     });
@@ -2010,7 +2166,7 @@ export const useStore = create<AppState>((set, get) => ({
       });
 
       if (oldFinalMatchIds.length > 0) {
-        supabase.from('tournoi2_matches').delete().in('id', oldFinalMatchIds).then();
+        deleteMatchesByIdsInDB(oldFinalMatchIds, state.currentClub.id);
       }
 
       const mergedSettings: TournamentSettings = {
@@ -2077,13 +2233,9 @@ export const useStore = create<AppState>((set, get) => ({
         }
       };
 
-      supabase.from('tournoi2_tournaments').update({
-        settings: finalSettingsToSave,
-        matches: [...qualifMatchIdsOnly, ...newMatchIds]
-      }).eq('id', tournamentId).then();
-
+      // Persisted via sync.ts (with fresh settings.matchMeta) when state.tournaments updates
       // 3. Auto-assign free tables to ready final matches with dispatchTournamentMatches
-      const { tables: dispatchedTables, matches: dispatchedMatches } = dispatchTournamentMatches(
+      const { tables: dispatchedTables, matches: dispatchedMatches, tournaments: dispatchedTournaments } = dispatchTournamentMatches(
         clearedTables,
         newMatches,
         updatedTournaments,
@@ -2117,7 +2269,7 @@ export const useStore = create<AppState>((set, get) => ({
       return {
         matches: dispatchedMatches,
         tables: dispatchedTables,
-        tournaments: updatedTournaments,
+        tournaments: dispatchedTournaments,
         activeMatchId: shouldClearActiveMatch ? null : state.activeMatchId
       };
     });
@@ -2150,7 +2302,7 @@ export const useStore = create<AppState>((set, get) => ({
       });
 
       if (oldFinalMatchIds.length > 0) {
-        supabase.from('tournoi2_matches').delete().in('id', oldFinalMatchIds).then();
+        deleteMatchesByIdsInDB(oldFinalMatchIds, state.currentClub.id);
       }
 
       const finalHandicap = getTournamentPhaseHandicap(tournament.settings, true);
@@ -2200,7 +2352,7 @@ export const useStore = create<AppState>((set, get) => ({
         }
       };
 
-      const { matches: dispatchedMatches, tables: dispatchedTables } = dispatchTournamentMatches(
+      const { matches: dispatchedMatches, tables: dispatchedTables, tournaments: dispatchedTournaments } = dispatchTournamentMatches(
         newTables,
         newMatches,
         updatedTournaments,
@@ -2211,7 +2363,7 @@ export const useStore = create<AppState>((set, get) => ({
       return {
         matches: dispatchedMatches,
         tables: dispatchedTables,
-        tournaments: updatedTournaments
+        tournaments: dispatchedTournaments
       };
     });
   },
@@ -2219,7 +2371,7 @@ export const useStore = create<AppState>((set, get) => ({
   toggleThirdPlaceMatch: (tournamentId: string) => {
     set((state) => {
       const tournament = state.tournaments[tournamentId];
-      if (!tournament) return state;
+      if (!tournament || tournament.format === 'double_ko_bracket') return state;
 
       const newMatches = { ...state.matches };
       const currentThirdPlace = tournament.matches
@@ -2248,11 +2400,11 @@ export const useStore = create<AppState>((set, get) => ({
           p2Id = semi2.winnerId === semi2.player1Id ? semi2.player2Id : semi2.player1Id;
         }
 
-        const { isWinningSets: matchWinning, handicap: finalH } = getPhaseRules(tournament.settings, 'third_place');
+        const { handicap: finalH } = getPhaseRules(tournament.settings, 'third_place');
         const p1Level = state.players[p1Id]?.level;
         const p2Level = state.players[p2Id]?.level;
         const targetSets = resolveDuelTargetSets(p1Level, p2Level, tournament.settings, true, 'third_place');
-        const duelMaxH = matchWinning ? Math.max(0, targetSets - 1) : undefined;
+        const duelMaxH = Math.max(0, targetSets - 1);
         const { h1, h2 } = (p1Id && p2Id)
           ? getMatchHandicap(p1Level, p2Level, finalH, duelMaxH)
           : { h1: 0, h2: 0 };
@@ -2284,40 +2436,34 @@ export const useStore = create<AppState>((set, get) => ({
           } as any
         };
 
-        supabase.from('tournoi2_tournaments').update({
-          settings: updatedTournament.settings,
-          matches: updatedTournament.matches
-        }).eq('id', tournamentId).then();
-
-        supabase.from('tournoi2_matches').insert({
+        // Persisted via sync.ts (with fresh settings.matchMeta) when state.tournaments updates
+        supabase.from('tournoi2_matches').upsert({
           id: thirdPlaceId,
-          club_id: state.currentClub.id,
-          tournament_id: tournamentId,
-          stage: 'third_place',
-          bracket_round: thirdPlaceRound,
-          bracket_position: 1,
-          player1_id: p1Id || null,
-          player2_id: p2Id || null,
-          target_sets: targetSets,
+          table_id: null,
+          player1_id: p1Id || '',
+          player2_id: p2Id || '',
           score1: h1,
           score2: h2,
-          handicap_p1: h1 > 0 ? h1 : null,
-          handicap_p2: h2 > 0 ? h2 : null,
           status: 'pending',
-          start_time: timestamp
-        }).then();
+          start_time: timestamp,
+          end_time: null,
+          winner_id: null,
+          tournament_id: tournamentId,
+          ...(clubColumnAvailable ? { club_id: state.currentClub.id } : {})
+        }).then(logSupabaseError(`toggleThirdPlaceMatch upsert ${thirdPlaceId}`));
 
-        const { tables: dispatchedTables, matches: dispatchedMatches } = dispatchTournamentMatches(
+        const { tables: dispatchedTables, matches: dispatchedMatches, tournaments: dispatchedTournaments } = dispatchTournamentMatches(
           state.tables,
           newMatches,
           { ...state.tournaments, [tournamentId]: updatedTournament },
-          tournamentId
+          tournamentId,
+          state.players
         );
 
         return {
           matches: dispatchedMatches,
           tables: dispatchedTables,
-          tournaments: { ...state.tournaments, [tournamentId]: updatedTournament }
+          tournaments: dispatchedTournaments
         };
       } else {
         // Désactiver la Petite Finale
@@ -2333,12 +2479,8 @@ export const useStore = create<AppState>((set, get) => ({
           } as any
         };
 
-        supabase.from('tournoi2_tournaments').update({
-          settings: updatedTournament.settings,
-          matches: updatedTournament.matches
-        }).eq('id', tournamentId).then();
-
-        supabase.from('tournoi2_matches').delete().eq('id', thirdPlaceId).then();
+        // Persisted via sync.ts (with fresh settings.matchMeta) when state.tournaments updates
+        deleteMatchByIdInDB(thirdPlaceId, state.currentClub.id);
 
         const newTables = { ...state.tables };
         Object.keys(newTables).forEach(tId => {
@@ -2375,11 +2517,11 @@ export const useStore = create<AppState>((set, get) => ({
         if (m && m.status === 'pending' && m.player1Id && m.player2Id) {
           const isFinal = isFinalStageMatch(m);
           const matchStage = m.stage || (m.id.includes('_third_place_') ? 'third_place' : (m.id.includes('_final_') ? 'final' : (isFinal ? 'quarter' : 'qualif')));
-          const { isWinningSets: matchWinning, handicap: matchH } = getPhaseRules(mergedSettings, matchStage);
+          const { handicap: matchH } = getPhaseRules(mergedSettings, matchStage);
           const p1Level = state.players[m.player1Id]?.level;
           const p2Level = state.players[m.player2Id]?.level;
           const targetSets = resolveDuelTargetSets(p1Level, p2Level, mergedSettings, isFinal, matchStage);
-          const maxH = matchWinning ? Math.max(0, targetSets - 1) : undefined;
+          const maxH = Math.max(0, targetSets - 1);
           const { h1, h2 } = getMatchHandicap(p1Level, p2Level, matchH, maxH);
           newMatches[mId] = {
             ...m,
@@ -2391,12 +2533,9 @@ export const useStore = create<AppState>((set, get) => ({
           };
           matchesUpdated = true;
           supabase.from('tournoi2_matches').update({
-            target_sets: targetSets,
             score1: h1,
-            score2: h2,
-            handicap_p1: h1 > 0 ? h1 : null,
-            handicap_p2: h2 > 0 ? h2 : null
-          }).eq('id', mId).then();
+            score2: h2
+          }).eq('id', mId).then(logSupabaseError(`updateTournamentSettings match ${mId}`));
         }
       });
 
@@ -2404,10 +2543,6 @@ export const useStore = create<AppState>((set, get) => ({
         ...tour,
         settings: mergedSettings
       };
-
-      supabase.from('tournoi2_tournaments').update({
-        settings: mergedSettings
-      }).eq('id', tournamentId).then();
 
       return {
         tournaments: {
@@ -2436,12 +2571,9 @@ export const useStore = create<AppState>((set, get) => ({
       };
 
       supabase.from('tournoi2_matches').update({
-        target_sets: targetSets,
-        handicap_p1: h1 > 0 ? h1 : null,
-        handicap_p2: h2 > 0 ? h2 : null,
         score1: updatedMatch.score1,
         score2: updatedMatch.score2
-      }).eq('id', matchId).then();
+      }).eq('id', matchId).then(logSupabaseError(`updateMatchSettings ${matchId}`));
 
       return {
         matches: {
@@ -2468,7 +2600,8 @@ export const useStore = create<AppState>((set, get) => ({
   addTable: (name) => {
     set((state) => {
       const id = `t_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-      const number = Object.keys(state.tables).length + 1;
+      const existingNumbers = Object.values(state.tables).map(t => Number(t.number) || 0);
+      const number = existingNumbers.length > 0 ? Math.max(...existingNumbers) + 1 : 1;
       const spawnX = 20 + Math.floor(Math.random() * 60);
       const spawnY = 20 + Math.floor(Math.random() * 60);
       return {
@@ -2532,17 +2665,20 @@ export const useStore = create<AppState>((set, get) => ({
         });
       }
 
+      const updatedPlayers = computeAllPlayersStats(state.players, newMatches, newTournaments);
+
       return {
         tournaments: newTournaments,
         tables: newTables,
-        matches: newMatches
+        matches: newMatches,
+        players: updatedPlayers
       };
     });
   },
 
   autoDispatchMatches: () => {
     set((state) => {
-      const { tables: dispatchedTables, matches: dispatchedMatches } = dispatchTournamentMatches(
+      const { tables: dispatchedTables, matches: dispatchedMatches, tournaments: dispatchedTournaments } = dispatchTournamentMatches(
         state.tables,
         state.matches,
         state.tournaments,
@@ -2551,10 +2687,15 @@ export const useStore = create<AppState>((set, get) => ({
       );
 
       // Only update if changes occurred
-      if (dispatchedTables !== state.tables || dispatchedMatches !== state.matches) {
+      if (
+        dispatchedTables !== state.tables ||
+        dispatchedMatches !== state.matches ||
+        dispatchedTournaments !== state.tournaments
+      ) {
         return {
           tables: dispatchedTables,
-          matches: dispatchedMatches
+          matches: dispatchedMatches,
+          ...(dispatchedTournaments !== state.tournaments ? { tournaments: dispatchedTournaments } : {})
         };
       }
       return state;
@@ -2597,9 +2738,6 @@ export const useStore = create<AppState>((set, get) => ({
           ...activeTour,
           settings: updatedSettings
         };
-        supabase.from('tournoi2_tournaments').update({
-          settings: updatedSettings
-        }).eq('id', activeTour.id).then();
       }
 
       if (!table) {

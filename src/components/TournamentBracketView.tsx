@@ -8,7 +8,7 @@ import {
 import { getTournamentQualificationStatus } from '../utils/qualifiers';
 import { getBracketSize, getBracketRounds, isFinalStageMatch, generateSeedingPairs } from '../utils/bracket';
 import { getClubLogoUrl, defaultClubLogo } from '../utils/logo';
-import { getMatchScoringRules, resolveDuelTargetSets, getPhaseRules } from '../utils/rules';
+import { getMatchScoringRules, resolveDuelTargetSets, getPhaseRules, getMaxAllowedFinalHandicap } from '../utils/rules';
 import { getPlayerAvatar } from '../utils/avatar';
 
 interface BracketViewProps {
@@ -40,6 +40,21 @@ export const TournamentBracketView: React.FC<BracketViewProps> = ({ onSelectTabl
   const [modalTpPrestige, setModalTpPrestige] = useState(3);
   const [modalTpMixed, setModalTpMixed] = useState(3);
   const [modalTpHandicap, setModalTpHandicap] = useState(0);
+
+  const modalMaxGfHandicap = getMaxAllowedFinalHandicap(modalGfMixed, modalGfIsWinning);
+  const modalMaxTpHandicap = getMaxAllowedFinalHandicap(modalTpMixed, modalTpIsWinning);
+
+  React.useEffect(() => {
+    if (modalGfHandicap > modalMaxGfHandicap) {
+      setModalGfHandicap(modalMaxGfHandicap);
+    }
+  }, [modalMaxGfHandicap, modalGfHandicap]);
+
+  React.useEffect(() => {
+    if (modalTpHandicap > modalMaxTpHandicap) {
+      setModalTpHandicap(modalMaxTpHandicap);
+    }
+  }, [modalMaxTpHandicap, modalTpHandicap]);
 
   const handleOpenLaunchModal = () => {
     const s = activeTournament?.settings;
@@ -95,8 +110,10 @@ export const TournamentBracketView: React.FC<BracketViewProps> = ({ onSelectTabl
   });
   const finalMatches = allTourMatches.filter(isFinalStageMatch);
 
-  // Check if active final matches have an inverted 1st vs 2nd pairing in semi 1
-  const hasInvertedSemi = Boolean(isFinalLaunched && ranking.length >= 2 && (() => {
+  const isDoubleKO = activeTournament.format === 'double_ko_bracket';
+
+  // Check if active final matches have an inverted 1st vs 2nd pairing in semi 1 (single KO uniquement)
+  const hasInvertedSemi = Boolean(!isDoubleKO && isFinalLaunched && ranking.length >= 2 && (() => {
     const s1 = finalMatches.find(m => (m.stage === 'semi' || m.id.includes('_semi_')) && (m.bracketPosition === 0 || m.id.includes('_semi_1_')));
     if (!s1 || s1.status === 'finished') return false;
     const r0 = ranking[0]?.id;
@@ -140,14 +157,16 @@ export const TournamentBracketView: React.FC<BracketViewProps> = ({ onSelectTabl
     const gfMatches = dkoMatches.filter(m => m.bracketType === 'grand_final' || m.id.includes('_gf_'));
 
     const toDisplayMatch = (m: Match, defaultTitle: string): DisplayMatch => {
-      const isBye = (!m.player2Id || m.player2Id === 'BYE') && m.status === 'finished';
+      const isEmptyBye = !m.player1Id && !m.player2Id && m.status === 'finished';
+      const isBye = isEmptyBye || ((!m.player2Id || m.player2Id === 'BYE') && m.status === 'finished');
       return {
         id: m.id,
         stage: m.stage || 'final',
         title: defaultTitle,
         round: m.bracketRound ?? 1,
         position: m.bracketPosition ?? 0,
-        player1Id: m.player1Id,
+        player1Id: isEmptyBye ? undefined : m.player1Id,
+        player1Label: isEmptyBye ? '⚡ BLANC (Exempt)' : undefined,
         player2Id: isBye ? undefined : m.player2Id,
         player2Label: isBye ? '⚡ BLANC (Exempt)' : undefined,
         score1: m.score1,
@@ -579,7 +598,7 @@ export const TournamentBracketView: React.FC<BracketViewProps> = ({ onSelectTabl
                 <ShieldCheck size={18} />
                 Tableau Officiel ({finalMatches.length} matchs)
               </div>
-              {numQualifiers >= 4 && (
+              {!isDoubleKO && numQualifiers >= 4 && (
                 <button
                   className="btn btn-outline"
                   title={finalMatches.some(m => m.stage === 'third_place' || m.id.includes('_third_place_')) ? "Désactiver la petite finale pour la 3ème place" : "Activer la petite finale pour la 3ème place"}
@@ -600,28 +619,30 @@ export const TournamentBracketView: React.FC<BracketViewProps> = ({ onSelectTabl
                   🥉 {finalMatches.some(m => m.stage === 'third_place' || m.id.includes('_third_place_')) ? 'Petite Finale active' : '+ Petite Finale'}
                 </button>
               )}
-              <button
-                className="btn btn-outline"
-                title="Rétablir les têtes de séries officielles : 1er vs 4ème et 2ème vs 3ème"
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '0.5rem',
-                  borderColor: 'var(--accent-primary)',
-                  color: 'var(--accent-primary)',
-                  padding: '0.5rem 0.9rem',
-                  fontSize: '0.85rem',
-                  fontWeight: 700,
-                  cursor: 'pointer'
-                }}
-                onClick={() => {
-                  if (confirm("Réaligner les duels de la phase finale selon le classement officiel (1er vs 4ème et 2ème vs 3ème) ?")) {
-                    reseedFinalStage(activeTournament.id);
-                  }
-                }}
-              >
-                <RefreshCw size={14} /> Réaligner 1er vs 4ème
-              </button>
+              {!isDoubleKO && (
+                <button
+                  className="btn btn-outline"
+                  title="Rétablir les têtes de séries officielles : 1er vs 4ème et 2ème vs 3ème"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '0.5rem',
+                    borderColor: 'var(--accent-primary)',
+                    color: 'var(--accent-primary)',
+                    padding: '0.5rem 0.9rem',
+                    fontSize: '0.85rem',
+                    fontWeight: 700,
+                    cursor: 'pointer'
+                  }}
+                  onClick={() => {
+                    if (confirm("Réaligner les duels de la phase finale selon le classement officiel (1er vs 4ème et 2ème vs 3ème) ?")) {
+                      reseedFinalStage(activeTournament.id);
+                    }
+                  }}
+                >
+                  <RefreshCw size={14} /> Réaligner 1er vs 4ème
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -823,17 +844,19 @@ export const TournamentBracketView: React.FC<BracketViewProps> = ({ onSelectTabl
                     </div>
 
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Handicap Amateur en duel Mixte :</span>
+                      <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                        Handicap Amateur en duel Mixte (max +{modalMaxGfHandicap}) :
+                      </span>
                       <select
-                        value={modalGfHandicap}
-                        onChange={(e) => setModalGfHandicap(parseInt(e.target.value) || 0)}
+                        value={Math.min(modalGfHandicap, modalMaxGfHandicap)}
+                        onChange={(e) => setModalGfHandicap(Math.min(modalMaxGfHandicap, parseInt(e.target.value) || 0))}
                         className="input-field"
-                        style={{ width: '120px', padding: '0.25rem 0.5rem', fontSize: '0.78rem' }}
+                        style={{ width: '130px', padding: '0.25rem 0.5rem', fontSize: '0.78rem' }}
                       >
                         <option value={0}>Aucun (0)</option>
-                        <option value={1}>+1 manche</option>
-                        <option value={2}>+2 manches</option>
-                        <option value={3}>+3 manches</option>
+                        <option value={1} disabled={1 > modalMaxGfHandicap}>+1 manche</option>
+                        <option value={2} disabled={2 > modalMaxGfHandicap}>+2 manches</option>
+                        <option value={3} disabled={3 > modalMaxGfHandicap}>+3 manches</option>
                       </select>
                     </div>
                   </div>
@@ -924,17 +947,19 @@ export const TournamentBracketView: React.FC<BracketViewProps> = ({ onSelectTabl
                       </div>
 
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Handicap Amateur en duel Mixte :</span>
+                        <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                          Handicap Amateur en duel Mixte (max +{modalMaxTpHandicap}) :
+                        </span>
                         <select
-                          value={modalTpHandicap}
-                          onChange={(e) => setModalTpHandicap(parseInt(e.target.value) || 0)}
+                          value={Math.min(modalTpHandicap, modalMaxTpHandicap)}
+                          onChange={(e) => setModalTpHandicap(Math.min(modalMaxTpHandicap, parseInt(e.target.value) || 0))}
                           className="input-field"
-                          style={{ width: '120px', padding: '0.25rem 0.5rem', fontSize: '0.78rem' }}
+                          style={{ width: '130px', padding: '0.25rem 0.5rem', fontSize: '0.78rem' }}
                         >
                           <option value={0}>Aucun (0)</option>
-                          <option value={1}>+1 manche</option>
-                          <option value={2}>+2 manches</option>
-                          <option value={3}>+3 manches</option>
+                          <option value={1} disabled={1 > modalMaxTpHandicap}>+1 manche</option>
+                          <option value={2} disabled={2 > modalMaxTpHandicap}>+2 manches</option>
+                          <option value={3} disabled={3 > modalMaxTpHandicap}>+3 manches</option>
                         </select>
                       </div>
                     </div>
@@ -963,13 +988,13 @@ export const TournamentBracketView: React.FC<BracketViewProps> = ({ onSelectTabl
                     grandFinalNbSetsAmateur: modalGfAmateur,
                     grandFinalNbSetsPrestige: modalGfPrestige,
                     grandFinalNbSetsMixed: modalGfMixed,
-                    grandFinalHandicapAmateurSets: modalGfHandicap,
+                    grandFinalHandicapAmateurSets: Math.min(modalGfHandicap, modalMaxGfHandicap),
                     thirdPlaceCustom: modalTpCustom,
                     thirdPlaceIsWinningSets: modalTpIsWinning,
                     thirdPlaceNbSetsAmateur: modalTpAmateur,
                     thirdPlaceNbSetsPrestige: modalTpPrestige,
                     thirdPlaceNbSetsMixed: modalTpMixed,
-                    thirdPlaceHandicapAmateurSets: modalTpHandicap
+                    thirdPlaceHandicapAmateurSets: Math.min(modalTpHandicap, modalMaxTpHandicap)
                   };
                   launchFinalStage(activeTournament.id, modalIncludeThirdPlace, customSettings);
                   setConfirmLaunchOpen(false);
@@ -1534,7 +1559,25 @@ export const TournamentBracketView: React.FC<BracketViewProps> = ({ onSelectTabl
         </div>
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.8rem' }}>
-          {ranking.slice(0, numQualifiers).map((p, idx) => {
+          {((activeTournament.format === 'double_ko_bracket' || activeTournament.format === 'direct_ko')
+            ? activeTournament.participants.map(pId =>
+                ranking.find(r => r.id === pId) || {
+                  id: pId,
+                  name: players[pId]?.name || 'Joueur',
+                  played: 0,
+                  totalMatches: 0,
+                  remainingMatches: 0,
+                  won: 0,
+                  lost: 0,
+                  sf: 0,
+                  sa: 0,
+                  pts: 0,
+                  maxPossiblePts: 0,
+                  isSure: true
+                }
+              )
+            : ranking.slice(0, numQualifiers)
+          ).map((p, idx) => {
             const playerObj = players[p.id];
             return (
               <div

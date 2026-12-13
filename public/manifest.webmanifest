@@ -1,0 +1,19 @@
+{
+  "name": "MonClubBillard",
+  "short_name": "MonClubBillard",
+  "description": "Application joueur, scoring live et tournois de billard",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#030807",
+  "theme_color": "#072e29",
+  "icons": [
+    {
+      "src": "./Logo.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

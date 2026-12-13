@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 import { useStore } from '../store';
 import { getPlayerAvatar } from '../utils/avatar';
@@ -35,41 +35,50 @@ const KpiTile: React.FC<{ label: string; value: number; suffix?: string; color: 
     background: 'rgba(0, 0, 0, 0.25)',
     border: `1px solid ${color}55`,
     borderRadius: '12px',
-    padding: '0.8rem 0.5rem',
+    padding: '0.75rem 0.5rem',
     textAlign: 'center',
-    boxShadow: `0 0 14px ${color}22`
+    boxShadow: `0 0 14px ${color}22`,
+    minWidth: 0
   }}>
-    <div style={{ fontSize: '1.7rem', fontWeight: 900, color, lineHeight: 1.1 }}>
+    <div style={{ fontSize: '1.55rem', fontWeight: 900, color, lineHeight: 1.1 }}>
       <CountUp value={value} suffix={suffix} />
     </div>
-    <div style={{ fontSize: '0.68rem', color: '#CCFBF1', fontWeight: 700, marginTop: '4px', letterSpacing: '0.5px' }}>{label}</div>
+    <div style={{ fontSize: '0.68rem', color: '#CCFBF1', fontWeight: 700, marginTop: '4px', letterSpacing: '0.4px' }}>{label}</div>
   </div>
 );
 
 const FormChart: React.FC<{ points: Array<{ index: number; rate: number; won: boolean }> }> = ({ points }) => {
+  const rawUid = useId();
+  const safeUid = rawUid.replace(/[^a-zA-Z0-9_-]/g, '');
+  const fillId = `formFill-${safeUid}`;
+  const glowId = `formGlow-${safeUid}`;
+
   const W = 320;
-  const H = 110;
-  const padX = 14;
+  const H = 114;
+  const padLeft = 32;
+  const padRight = 12;
   const padY = 12;
+
   if (points.length < 2) {
     return (
-      <div style={{ color: '#CCFBF1', fontSize: '0.8rem', textAlign: 'center', padding: '1.5rem 0', opacity: 0.8 }}>
+      <div style={{ color: '#CCFBF1', fontSize: '0.8rem', textAlign: 'center', padding: '1.4rem 0', opacity: 0.85 }}>
         Pas encore assez de matchs pour tracer la courbe de forme.
       </div>
     );
   }
-  const xs = (i: number) => padX + (i * (W - padX * 2)) / (points.length - 1);
+  const xs = (i: number) => padLeft + (i * (W - padLeft - padRight)) / (points.length - 1);
   const ys = (rate: number) => padY + ((100 - rate) * (H - padY * 2)) / 100;
   const line = points.map((p, i) => `${i === 0 ? 'M' : 'L'}${xs(i).toFixed(1)},${ys(p.rate).toFixed(1)}`).join(' ');
   const area = `${line} L${xs(points.length - 1).toFixed(1)},${H - padY} L${xs(0).toFixed(1)},${H - padY} Z`;
+
   return (
     <svg viewBox={`0 0 ${W} ${H}`} width="100%" style={{ display: 'block', overflow: 'visible' }}>
       <defs>
-        <linearGradient id="formFill" x1="0" y1="0" x2="0" y2="1">
+        <linearGradient id={fillId} x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stopColor="#34d399" stopOpacity="0.45" />
           <stop offset="100%" stopColor="#34d399" stopOpacity="0" />
         </linearGradient>
-        <filter id="formGlow">
+        <filter id={glowId}>
           <feGaussianBlur stdDeviation="2" result="b" />
           <feMerge>
             <feMergeNode in="b" />
@@ -79,11 +88,11 @@ const FormChart: React.FC<{ points: Array<{ index: number; rate: number; won: bo
       </defs>
       {[0, 50, 100].map(v => (
         <g key={v}>
-          <line x1={padX} x2={W - padX} y1={ys(v)} y2={ys(v)} stroke="rgba(255,255,255,0.1)" strokeDasharray="3 4" />
-          <text x={2} y={ys(v) + 3} fontSize="8" fill="rgba(204,251,241,0.7)">{v}%</text>
+          <line x1={padLeft} x2={W - padRight} y1={ys(v)} y2={ys(v)} stroke="rgba(255,255,255,0.12)" strokeDasharray="3 4" />
+          <text x={padLeft - 5} y={ys(v) + 3} textAnchor="end" fontSize="8.5" fill="rgba(204,251,241,0.8)">{v}%</text>
         </g>
       ))}
-      <path d={area} fill="url(#formFill)" />
+      <path d={area} fill={`url(#${fillId})`} />
       <path
         d={line}
         fill="none"
@@ -91,7 +100,7 @@ const FormChart: React.FC<{ points: Array<{ index: number; rate: number; won: bo
         strokeWidth="2.5"
         strokeLinejoin="round"
         strokeLinecap="round"
-        filter="url(#formGlow)"
+        filter={`url(#${glowId})`}
         pathLength={1}
         style={{ strokeDasharray: 1, strokeDashoffset: 1, animation: 'drawLine 1.2s ease-out forwards' }}
       />
@@ -100,7 +109,7 @@ const FormChart: React.FC<{ points: Array<{ index: number; rate: number; won: bo
           key={i}
           cx={xs(i)}
           cy={ys(p.rate)}
-          r={3.4}
+          r={3.5}
           fill={p.won ? '#34d399' : '#f87171'}
           stroke="#04120f"
           strokeWidth="1.2"
@@ -116,6 +125,8 @@ interface PlayerStatsDashboardProps {
 
 export const PlayerStatsDashboard: React.FC<PlayerStatsDashboardProps> = ({ playerId }) => {
   const { players, matches, tournaments } = useStore();
+  const [selectedMatchId, setSelectedMatchId] = useState<string | null>(null);
+  const [selectedBadgeId, setSelectedBadgeId] = useState<string | null>(null);
 
   const computed = useMemo(() => computeAllPlayersStats(players, matches, tournaments), [players, matches, tournaments]);
   const player = computed[playerId] || players[playerId];
@@ -136,6 +147,8 @@ export const PlayerStatsDashboard: React.FC<PlayerStatsDashboardProps> = ({ play
   const setsTotal = setsWon + setsLost;
   const setRatio = setsTotal > 0 ? Math.round((setsWon / setsTotal) * 100) : 0;
   const last10 = history.slice(-10);
+  const selectedMatch = last10.find((h) => h.matchId === selectedMatchId) || last10[last10.length - 1] || null;
+  const selectedBadge = badges.find((b) => b.id === selectedBadgeId) || null;
 
   const sectionTitle: React.CSSProperties = {
     fontSize: '0.78rem',
@@ -147,26 +160,29 @@ export const PlayerStatsDashboard: React.FC<PlayerStatsDashboardProps> = ({ play
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.2rem', color: '#fff' }}>
-      {/* En-tête joueur */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem', color: '#fff' }}>
+      {/* En-tête joueur (espacé du bouton X en haut à droite) */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem', paddingRight: '2.5rem', flexWrap: 'wrap' }}>
         <img
           src={getPlayerAvatar(player)}
           alt={player.name}
           style={{
-            width: '72px',
-            height: '72px',
+            width: '64px',
+            height: '64px',
             borderRadius: '50%',
             objectFit: 'cover',
+            flexShrink: 0,
             border: `3px solid ${isPrestige ? '#ffd700' : '#34d399'}`,
-            boxShadow: `0 0 20px ${isPrestige ? 'rgba(255,215,0,0.4)' : 'rgba(52,211,153,0.4)'}`
+            boxShadow: `0 0 18px ${isPrestige ? 'rgba(255,215,0,0.4)' : 'rgba(52,211,153,0.4)'}`
           }}
         />
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ fontSize: '1.4rem', fontWeight: 900 }}>{player.name}</div>
-          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap', marginTop: '3px' }}>
+        <div style={{ flex: '1 1 130px', minWidth: 0 }}>
+          <div style={{ fontSize: '1.25rem', fontWeight: 900, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {player.name}
+          </div>
+          <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center', flexWrap: 'wrap', marginTop: '3px' }}>
             <span style={{
-              fontSize: '0.72rem',
+              fontSize: '0.7rem',
               fontWeight: 800,
               color: isPrestige ? '#ffd700' : '#34d399',
               background: isPrestige ? 'rgba(255,215,0,0.15)' : 'rgba(52,211,153,0.15)',
@@ -177,56 +193,100 @@ export const PlayerStatsDashboard: React.FC<PlayerStatsDashboardProps> = ({ play
               {isPrestige ? '👑 Prestige' : '🎯 Amateur'}
             </span>
             {(player.clubName || stats.clubName) && (
-              <span style={{ fontSize: '0.74rem', color: '#CCFBF1' }}>{player.clubName || stats.clubName}</span>
+              <span style={{ fontSize: '0.73rem', color: '#CCFBF1' }}>{player.clubName || stats.clubName}</span>
             )}
           </div>
         </div>
-        <div style={{ textAlign: 'right', marginRight: '1.6rem' }}>
-          <div style={{ fontSize: '1.8rem', fontWeight: 900, color: '#FBBF24', lineHeight: 1 }}>
+        <div style={{
+          textAlign: 'right',
+          background: 'rgba(0, 0, 0, 0.25)',
+          border: '1px solid rgba(251, 191, 36, 0.35)',
+          borderRadius: '12px',
+          padding: '0.4rem 0.7rem',
+          flexShrink: 0
+        }}>
+          <div style={{ fontSize: '1.5rem', fontWeight: 900, color: '#FBBF24', lineHeight: 1 }}>
             <CountUp value={points} />
           </div>
-          <div style={{ fontSize: '0.68rem', color: '#CCFBF1', fontWeight: 700 }}>PTS CLUB</div>
+          <div style={{ fontSize: '0.64rem', color: '#CCFBF1', fontWeight: 700, marginTop: '2px' }}>PTS CLUB</div>
         </div>
       </div>
 
-      {/* KPI */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '0.6rem' }}>
+      {/* KPI (4 cols desktop -> 2x2 mobile via .kpi-grid-4) */}
+      <div className="kpi-grid-4">
         <KpiTile label="MATCHS" value={stats.matchesPlayed} color="#38bdf8" />
         <KpiTile label="VICTOIRES" value={stats.wins} color="#34d399" />
         <KpiTile label="WIN RATE" value={stats.winRate} suffix="%" color="#FBBF24" />
         <KpiTile label="MEILLEURE SÉRIE" value={bestStreak} color="#fb923c" />
       </div>
 
-      {/* Courbe de forme */}
+      {/* Courbe de forme + 10 derniers matchs cliquables (touch-friendly) */}
       <div>
         <h4 style={sectionTitle}>📈 Courbe de forme (taux de victoire cumulé)</h4>
         <div style={{ background: 'rgba(0,0,0,0.25)', borderRadius: '12px', padding: '0.8rem', border: '1px solid rgba(52,211,153,0.2)' }}>
           <FormChart points={curve} />
           {last10.length > 0 && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '4px', marginTop: '0.6rem', flexWrap: 'wrap' }}>
-              <span style={{ fontSize: '0.7rem', color: '#CCFBF1', marginRight: '4px' }}>10 derniers :</span>
-              {last10.map(h => (
-                <span key={h.matchId} title={`${h.setsFor}-${h.setsAgainst}`} style={{
-                  width: '22px',
-                  height: '22px',
-                  borderRadius: '6px',
-                  display: 'inline-flex',
+            <>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '5px', marginTop: '0.65rem', flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '0.72rem', color: '#CCFBF1', marginRight: '2px' }}>10 derniers :</span>
+                {last10.map(h => {
+                  const active = selectedMatch?.matchId === h.matchId;
+                  return (
+                    <button
+                      key={h.matchId}
+                      type="button"
+                      onClick={() => setSelectedMatchId(h.matchId)}
+                      aria-label={`${h.won ? 'Victoire' : 'Défaite'} ${h.setsFor}-${h.setsAgainst} contre ${players[h.opponentId]?.name || 'Joueur'}`}
+                      style={{
+                        width: '26px',
+                        height: '26px',
+                        borderRadius: '7px',
+                        border: active ? '2px solid #FFFFFF' : '1px solid transparent',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        fontSize: '0.72rem',
+                        fontWeight: 900,
+                        color: '#04120f',
+                        background: h.won ? '#34d399' : '#f87171',
+                        cursor: 'pointer',
+                        transform: active ? 'scale(1.1)' : 'none',
+                        transition: 'transform 0.15s ease'
+                      }}
+                    >
+                      {h.won ? 'V' : 'D'}
+                    </button>
+                  );
+                })}
+                {streak.type && (
+                  <span style={{ marginLeft: 'auto', fontSize: '0.72rem', fontWeight: 800, color: streak.type === 'W' ? '#34d399' : '#f87171' }}>
+                    Série : {streak.length} {streak.type === 'W' ? 'V' : 'D'}
+                  </span>
+                )}
+              </div>
+
+              {selectedMatch && (
+                <div style={{
+                  marginTop: '0.6rem',
+                  padding: '0.5rem 0.7rem',
+                  borderRadius: '8px',
+                  background: 'rgba(255, 255, 255, 0.06)',
+                  border: '1px solid rgba(45, 212, 191, 0.25)',
+                  display: 'flex',
                   alignItems: 'center',
-                  justifyContent: 'center',
-                  fontSize: '0.7rem',
-                  fontWeight: 900,
-                  color: '#04120f',
-                  background: h.won ? '#34d399' : '#f87171'
+                  justifyContent: 'space-between',
+                  gap: '0.5rem',
+                  fontSize: '0.78rem'
                 }}>
-                  {h.won ? 'V' : 'D'}
-                </span>
-              ))}
-              {streak.type && (
-                <span style={{ marginLeft: 'auto', fontSize: '0.72rem', fontWeight: 800, color: streak.type === 'W' ? '#34d399' : '#f87171' }}>
-                  Série en cours : {streak.length} {streak.type === 'W' ? 'victoire(s)' : 'défaite(s)'}
-                </span>
+                  <span style={{ color: '#CCFBF1', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    vs <strong style={{ color: '#FFFFFF' }}>{players[selectedMatch.opponentId]?.name || 'Adversaire'}</strong>
+                  </span>
+                  <span style={{ fontWeight: 900, color: selectedMatch.won ? '#34d399' : '#f87171', flexShrink: 0 }}>
+                    {selectedMatch.won ? 'Victoire' : 'Défaite'} {selectedMatch.setsFor} - {selectedMatch.setsAgainst}
+                  </span>
+                </div>
               )}
-            </div>
+            </>
           )}
         </div>
       </div>
@@ -255,7 +315,7 @@ export const PlayerStatsDashboard: React.FC<PlayerStatsDashboardProps> = ({ play
       <div>
         <h4 style={sectionTitle}>⚔️ Face à face (adversaires les plus rencontrés)</h4>
         {h2h.length === 0 ? (
-          <div style={{ color: '#CCFBF1', fontSize: '0.8rem', opacity: 0.8 }}>Aucun match terminé pour le moment.</div>
+          <div style={{ color: '#CCFBF1', fontSize: '0.8rem', opacity: 0.85 }}>Aucun match terminé pour le moment.</div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
             {h2h.map(row => {
@@ -292,33 +352,58 @@ export const PlayerStatsDashboard: React.FC<PlayerStatsDashboardProps> = ({ play
         )}
       </div>
 
-      {/* Badges */}
+      {/* Badges (cliquables au touch pour lire la description) */}
       <div>
         <h4 style={sectionTitle}>🏅 Badges</h4>
         {badges.length === 0 ? (
-          <div style={{ color: '#CCFBF1', fontSize: '0.8rem', opacity: 0.8 }}>
+          <div style={{ color: '#CCFBF1', fontSize: '0.8rem', opacity: 0.85 }}>
             Pas encore de badge : enchaîne les victoires pour en débloquer !
           </div>
         ) : (
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-            {badges.map(b => (
-              <span key={b.id} title={b.description} style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '6px',
-                padding: '5px 11px',
-                borderRadius: '999px',
+          <>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+              {badges.map(b => {
+                const isActive = selectedBadge?.id === b.id;
+                return (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => setSelectedBadgeId(isActive ? null : b.id)}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      padding: '5px 11px',
+                      borderRadius: '999px',
+                      fontSize: '0.78rem',
+                      fontWeight: 800,
+                      color: b.color,
+                      background: `${b.color}1f`,
+                      border: `1.5px solid ${isActive ? '#FFFFFF' : `${b.color}66`}`,
+                      boxShadow: `0 0 12px ${b.color}33`,
+                      cursor: 'pointer',
+                      fontFamily: 'inherit'
+                    }}
+                  >
+                    <span>{b.icon}</span>{b.label}
+                  </button>
+                );
+              })}
+            </div>
+            {selectedBadge && (
+              <div style={{
+                marginTop: '0.55rem',
+                padding: '0.5rem 0.75rem',
+                borderRadius: '10px',
+                background: 'rgba(0, 0, 0, 0.3)',
+                border: `1px solid ${selectedBadge.color}66`,
                 fontSize: '0.78rem',
-                fontWeight: 800,
-                color: b.color,
-                background: `${b.color}1f`,
-                border: `1px solid ${b.color}66`,
-                boxShadow: `0 0 12px ${b.color}33`
+                color: '#CCFBF1'
               }}>
-                <span>{b.icon}</span>{b.label}
-              </span>
-            ))}
-          </div>
+                <strong style={{ color: selectedBadge.color }}>{selectedBadge.icon} {selectedBadge.label} :</strong> {selectedBadge.description}
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>
@@ -351,7 +436,7 @@ export const PlayerStatsModal: React.FC<PlayerStatsModalProps> = ({ playerId, on
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        padding: '1rem'
+        padding: '0.85rem'
       }}
     >
       <div
@@ -360,10 +445,10 @@ export const PlayerStatsModal: React.FC<PlayerStatsModalProps> = ({ playerId, on
         style={{
           width: '100%',
           maxWidth: '640px',
-          maxHeight: '92vh',
+          maxHeight: '92dvh',
           overflowY: 'auto',
           position: 'relative',
-          padding: '1.5rem',
+          padding: '1.25rem',
           borderRadius: '18px',
           background: 'linear-gradient(155deg, rgba(14, 90, 82, 0.96) 0%, rgba(4, 26, 23, 0.98) 100%)',
           border: '1.5px solid rgba(45, 212, 191, 0.5)',
@@ -371,14 +456,15 @@ export const PlayerStatsModal: React.FC<PlayerStatsModalProps> = ({ playerId, on
         }}
       >
         <button
+          type="button"
           onClick={onClose}
           aria-label="Fermer"
           style={{
             position: 'absolute',
             top: '12px',
             right: '12px',
-            background: 'rgba(255,255,255,0.08)',
-            border: '1px solid rgba(255,255,255,0.2)',
+            background: 'rgba(255,255,255,0.1)',
+            border: '1px solid rgba(255,255,255,0.25)',
             color: '#fff',
             width: '32px',
             height: '32px',
@@ -386,7 +472,8 @@ export const PlayerStatsModal: React.FC<PlayerStatsModalProps> = ({ playerId, on
             cursor: 'pointer',
             display: 'flex',
             alignItems: 'center',
-            justifyContent: 'center'
+            justifyContent: 'center',
+            zIndex: 2
           }}
         >
           <X size={16} />

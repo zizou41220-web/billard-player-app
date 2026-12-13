@@ -195,6 +195,28 @@ const QualifiersCountSelector: React.FC<QualifiersCountSelectorProps> = ({
   );
 };
 
+const getClubAdminPin = (clubId: string): string => {
+  if (typeof window === 'undefined') return '1234';
+  try {
+    return localStorage.getItem(`mcb_admin_pin_${clubId}`) || '1234';
+  } catch {
+    return '1234';
+  }
+};
+
+const getStageBadgeText = (stage?: string, uppercase = false): string => {
+  let label = '🎯 Phase Finale';
+  if (stage === 'final') label = '🏆 Grande Finale';
+  else if (stage === 'third_place') label = '🥉 Petite Finale';
+  else if (stage === 'semi') label = '⚔️ 1/2 Finale';
+  else if (stage === 'quarter') label = '🎯 1/4 Finale';
+  else if (stage === 'round_of_16') label = '🎯 1/8 Finale';
+  else if (stage === 'round_of_32') label = '🎯 1/16 Finale';
+  else if (stage === 'round_of_64') label = '🎯 1/32 Finale';
+  else if (stage === 'round_of_128') label = '🎯 1/64 Finale';
+  return uppercase ? label.toUpperCase() : label;
+};
+
 const AdminView: React.FC = () => {
   const {
     tournaments, matches, players, tables, currentClub, setClub,
@@ -268,7 +290,15 @@ const AdminView: React.FC = () => {
   const [clubNameInput, setClubNameInput] = useState(currentClub.name);
   const [clubIdInput, setClubIdInput] = useState(currentClub.id);
   const [clubLogoInput, setClubLogoInput] = useState(currentClub.logoUrl || defaultClubLogo);
+  const [clubAdminPinInput, setClubAdminPinInput] = useState(() => getClubAdminPin(currentClub.id));
   const [clubSavedFeedback, setClubSavedFeedback] = useState(false);
+
+  useEffect(() => {
+    setClubNameInput(currentClub.name);
+    setClubIdInput(currentClub.id);
+    setClubLogoInput(currentClub.logoUrl || defaultClubLogo);
+    setClubAdminPinInput(getClubAdminPin(currentClub.id));
+  }, [currentClub.id, currentClub.name, currentClub.logoUrl]);
   const [copiedClubUrl, setCopiedClubUrl] = useState(false);
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1440
@@ -308,8 +338,25 @@ const AdminView: React.FC = () => {
   // Tournament Setup State
   const [newTourName, setNewTourName] = useState('');
   const [newTourFormat, setNewTourFormat] = useState<any>('cartesien');
-  const [selectedTables, setSelectedTables] = useState<string[]>([]);
+  const [selectedTables, setSelectedTables] = useState<string[]>(() =>
+    Object.values(tables).sort((a, b) => a.number - b.number).map(t => t.id)
+  );
+  const hasAutoSelectedTablesRef = React.useRef<boolean>(Object.keys(tables).length > 0);
   const [selectedPlayers, setSelectedPlayers] = useState<string[]>([]);
+
+  // Pré-sélectionner automatiquement les billards du club au chargement et nettoyer les tables supprimées
+  React.useEffect(() => {
+    const orderedIds = Object.values(tables).sort((a, b) => a.number - b.number).map(t => t.id);
+    if (orderedIds.length === 0) return;
+    setSelectedTables(prev => {
+      if (!hasAutoSelectedTablesRef.current && prev.length === 0) {
+        hasAutoSelectedTablesRef.current = true;
+        return orderedIds;
+      }
+      const valid = prev.filter(id => Boolean(tables[id]));
+      return valid.length === prev.length ? prev : valid;
+    });
+  }, [tables]);
   const [launcherPlayerSearch, setLauncherPlayerSearch] = useState('');
   const [qualifNbSetsAmateur, setQualifNbSetsAmateur] = useState(1);
   const [qualifNbSetsPrestige, setQualifNbSetsPrestige] = useState(1);
@@ -441,7 +488,11 @@ const AdminView: React.FC = () => {
     const nextDist: Record<string, string[]> = {};
     currentPoolNames.forEach(pName => { nextDist[pName] = []; });
 
-    const shuffled = [...selectedPlayers].sort(() => 0.5 - Math.random());
+    const shuffled = [...selectedPlayers];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
     shuffled.forEach((pId, idx) => {
       const pName = currentPoolNames[idx % qualifNbPoules];
       nextDist[pName].push(pId);
@@ -3402,7 +3453,7 @@ const AdminView: React.FC = () => {
                           : `Les ${qualifStatus.numQualifiers} qualifiés sont connus !`}
                       </div>
                       <div style={{ fontSize: '0.82rem', color: '#CCFBF1' }}>
-                        {ranking.slice(0, qualifStatus.numQualifiers).map((p, idx) => `#${idx + 1} ${p.name}`).join(' • ')}
+                        {qualifStatus.ranking.slice(0, qualifStatus.numQualifiers).map((p, idx) => `#${idx + 1} ${p.name}`).join(' • ')}
                       </div>
                     </div>
                   </div>
@@ -4049,8 +4100,8 @@ const AdminView: React.FC = () => {
                             setIsAdminUnlocked(false);
                             setEditingFinishedMatchId(null);
                           } else {
-                            const pin = prompt("Entrez le code PIN Admin (1234) pour modifier les scores :");
-                            if (pin === '1234') {
+                            const pin = prompt("Entrez le code PIN Gérant pour modifier les scores :");
+                            if (pin === getClubAdminPin(currentClub.id)) {
                               setIsAdminUnlocked(true);
                             } else if (pin !== null) {
                               alert("Code PIN incorrect.");
@@ -4184,6 +4235,10 @@ const AdminView: React.FC = () => {
                                     className="btn btn-neon"
                                     style={{ flex: 1, fontSize: '0.75rem', padding: '0.35rem' }}
                                     onClick={() => {
+                                      if (editFinishedScore1 === 0 && editFinishedScore2 === 0) {
+                                        alert("Impossible d'enregistrer un match terminé à 0 - 0 : veuillez saisir un score réel (au moins 1 manche jouée).");
+                                        return;
+                                      }
                                       updateFinishedMatchScore(m.id, editFinishedScore1, editFinishedScore2);
                                       setEditingFinishedMatchId(null);
                                     }}
@@ -4443,7 +4498,7 @@ const AdminView: React.FC = () => {
                               </span>
                               {match.stage && match.stage !== 'qualif' && (
                                 <span style={{ background: '#F59E0B', color: '#111827', fontSize: '0.7rem', fontWeight: 900, padding: '1px 7px', borderRadius: '4px' }}>
-                                  {match.stage === 'final' ? '🏆 Finale' : match.stage === 'semi' ? '⚔️ 1/2 Finale' : '🎯 1/4 Finale'}
+                                  {getStageBadgeText(match.stage)}
                                 </span>
                               )}
                             </div>
@@ -5163,6 +5218,25 @@ const AdminView: React.FC = () => {
                     />
                   </div>
 
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                    <label style={{ fontSize: '0.85rem', color: 'var(--text-muted)', fontWeight: 600 }}>
+                      Code PIN Gérant (modification des scores terminés)
+                    </label>
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={12}
+                      className="input-field"
+                      placeholder="PIN personnalisé (défaut : 4 chiffres)"
+                      value={clubAdminPinInput}
+                      onChange={e => setClubAdminPinInput(e.target.value.replace(/\s/g, ''))}
+                      style={{ maxWidth: '220px' }}
+                    />
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                      Enregistré localement pour ce club. Demandé uniquement pour déverrouiller la correction des scores.
+                    </span>
+                  </div>
+
                   <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginTop: '1rem' }}>
                     <button
                       className="btn btn-neon"
@@ -5170,6 +5244,11 @@ const AdminView: React.FC = () => {
                       onClick={() => {
                         const trimmedName = clubNameInput.trim() || 'Mon Club Billard';
                         const trimmedId = clubIdInput.trim() || 'bc41';
+                        const cleanPin = clubAdminPinInput.trim() || '1234';
+                        try {
+                          localStorage.setItem(`mcb_admin_pin_${trimmedId}`, cleanPin);
+                        } catch {}
+                        setClubAdminPinInput(cleanPin);
                         setClub({
                           name: trimmedName,
                           id: trimmedId,
@@ -5485,7 +5564,7 @@ const AdminView: React.FC = () => {
                       border: '1px solid rgba(255, 215, 0, 0.35)',
                       whiteSpace: 'nowrap'
                     }}>
-                      {match.stage === 'final' ? '🏆 GRANDE FINALE' : match.stage === 'semi' ? '⚔️ DEMI-FINALE' : '🎯 1/4 DE FINALE'}
+                      {getStageBadgeText(match.stage, true)}
                     </span>
                   )}
                 </div>
@@ -6009,9 +6088,9 @@ const AdminView: React.FC = () => {
                                       {wm.poolName}
                                     </span>
                                   )}
-                                  {wm.stage && (
+                                  {wm.stage && wm.stage !== 'qualif' && (
                                     <span style={{ fontSize: '0.65rem', color: '#ffd700', fontWeight: 700 }}>
-                                      {wm.stage}
+                                      {getStageBadgeText(wm.stage)}
                                     </span>
                                   )}
                                 </div>
@@ -6133,9 +6212,17 @@ const AdminView: React.FC = () => {
         const curTable = tables[postponingMatchModal.tableId];
         const tableName = curTable?.name || `Table ${curTable?.number || postponingMatchModal.tableId}`;
 
-        // Find available waiting matches from active tournament
-        const activeTourMatches = activeTournament ? Object.values(matches).filter(m => activeTournament.matches.includes(m.id)) : [];
-        const waitingList = activeTourMatches.filter(m => m.status === 'pending' && !m.tableId && m.id !== postponingMatchModal.matchId);
+        // Find available waiting matches from active tournament (filtered by stage/Byes/players and sorted by scheduler)
+        const waitingList = sortTournamentMatchesForScheduling(
+          pendingTourMatches.filter(m =>
+            m.status === 'pending' &&
+            !getEffectiveTableId(m) &&
+            m.id !== postponingMatchModal.matchId &&
+            !isByeMatch(m) &&
+            Boolean(m.player1Id && m.player2Id)
+          ),
+          scheduleContext
+        );
 
         return (
           <div
@@ -6263,9 +6350,9 @@ const AdminView: React.FC = () => {
                                 {players[m.player1Id]?.name} <span style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>VS</span> {players[m.player2Id]?.name}
                               </span>
                             </div>
-                            {m.stage && (
-                              <div style={{ fontSize: '0.7rem', color: 'var(--accent-primary)', marginTop: '0.1rem', textTransform: 'uppercase' }}>
-                                {m.stage}
+                            {m.stage && m.stage !== 'qualif' && (
+                              <div style={{ fontSize: '0.7rem', color: 'var(--accent-primary)', marginTop: '0.1rem' }}>
+                                {getStageBadgeText(m.stage)}
                               </div>
                             )}
                             {busyConflict.busy && (
@@ -7089,9 +7176,9 @@ const AdminView: React.FC = () => {
                       {m.poolName}
                     </span>
                   )}
-                  {m.stage && (
+                  {m.stage && m.stage !== 'qualif' && (
                     <span style={{ fontSize: '0.72rem', color: '#ffd700', fontWeight: 800, background: 'rgba(255, 215, 0, 0.15)', padding: '2px 7px', borderRadius: '4px', border: '1px solid rgba(255, 215, 0, 0.3)' }}>
-                      {m.stage === 'final' ? '🏆 Finale' : m.stage === 'semi' ? '⚔️ 1/2 Finale' : m.stage === 'third_place' ? '🥉 Petite Finale' : m.stage}
+                      {getStageBadgeText(m.stage)}
                     </span>
                   )}
                 </div>
@@ -7267,6 +7354,8 @@ const AdminView: React.FC = () => {
               }}>
                 {winnerName ? (
                   <span>🏆 Victoire de <strong>{winnerName}</strong> ({directScore1} - {directScore2})</span>
+                ) : (directScore1 === 0 && directScore2 === 0) ? (
+                  <span>⚠️ Veuillez saisir un score réel (au moins 1 manche jouée) pour valider ce match.</span>
                 ) : isTieForbidden ? (
                   <span>⚠️ Égalité interdite en phase finale ! Un joueur doit remporter le match.</span>
                 ) : (
@@ -7287,7 +7376,7 @@ const AdminView: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-neon"
-                  disabled={isTieForbidden && directScore1 === directScore2}
+                  disabled={(directScore1 === 0 && directScore2 === 0) || (isTieForbidden && directScore1 === directScore2)}
                   style={{
                     flex: 2,
                     padding: '0.75rem',
@@ -7295,19 +7384,18 @@ const AdminView: React.FC = () => {
                     color: '#000',
                     fontWeight: 900,
                     fontSize: '0.95rem',
-                    opacity: (isTieForbidden && directScore1 === directScore2) ? 0.35 : 1,
-                    cursor: (isTieForbidden && directScore1 === directScore2) ? 'not-allowed' : 'pointer',
+                    opacity: ((directScore1 === 0 && directScore2 === 0) || (isTieForbidden && directScore1 === directScore2)) ? 0.35 : 1,
+                    cursor: ((directScore1 === 0 && directScore2 === 0) || (isTieForbidden && directScore1 === directScore2)) ? 'not-allowed' : 'pointer',
                     display: 'flex',
                     alignItems: 'center',
                     gap: '6px'
                   }}
                   onClick={() => {
+                    if (directScore1 === 0 && directScore2 === 0) {
+                      return alert("Impossible d'enregistrer un match terminé à 0 - 0 : veuillez saisir un score réel (au moins 1 manche jouée).");
+                    }
                     if (isTieForbidden && directScore1 === directScore2) {
                       return alert("Impossible d'enregistrer un match de phase finale sur une égalité !");
-                    }
-                    if (directScore1 === 0 && directScore2 === 0) {
-                      const confirmZero = window.confirm("Le score saisi est de 0 - 0. Voulez-vous vraiment enregistrer ce score ?");
-                      if (!confirmZero) return;
                     }
                     updateFinishedMatchScore(m.id, directScore1, directScore2);
                     if (selectedTableForQR && tables[selectedTableForQR]?.currentMatchId === m.id) {

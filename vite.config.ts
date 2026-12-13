@@ -48,12 +48,47 @@ function detectLanIp(): string {
 }
 
 const PORT = 5173
-const lanUrl = `https://${detectLanIp()}:${PORT}`
-console.log(`\n  📱 Adresse pour les smartphones : ${lanUrl}\n`)
+const isCI = Boolean(process.env.CI)
+const lanUrl = isCI ? '' : `https://${detectLanIp()}:${PORT}`
+if (!isCI) {
+  console.log(`\n  📱 Adresse pour les smartphones : ${lanUrl}\n`)
+}
 
 export default defineConfig({
   base: './',
   plugins: [react(), basicSsl(), rtmpRelayPlugin()],
   server: { host: true, port: PORT, strictPort: true },
   define: { __LAN_URL__: JSON.stringify(lanUrl) },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined
+          if (
+            id.includes('react-dom') ||
+            id.includes('/react/') ||
+            id.includes('\\react\\') ||
+            id.includes('scheduler')
+          ) {
+            return 'vendor-react'
+          }
+          if (id.includes('@supabase')) {
+            return 'vendor-supabase'
+          }
+          if (
+            id.includes('react-qr-code') ||
+            id.includes('@yudiel/react-qr-scanner') ||
+            id.includes('barcode-detector') ||
+            id.includes('qrcode')
+          ) {
+            return 'vendor-qr'
+          }
+          if (id.includes('lucide-react')) {
+            return 'vendor-icons'
+          }
+          return undefined
+        }
+      }
+    }
+  }
 })

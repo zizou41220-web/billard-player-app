@@ -1,7 +1,7 @@
 {
   "name": "billard-player-app",
   "private": true,
-  "version": "2.3.8",
+  "version": "2.3.9",
   "type": "module",
   "scripts": {
     "dev": "vite --host",
@@ -11,7 +11,6 @@
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.117.3",
-    "@vitejs/plugin-basic-ssl": "^1.1.0",
     "@yudiel/react-qr-scanner": "^2.6.0",
     "lucide-react": "^0.364.0",
     "react": "^18.2.0",
@@ -22,6 +21,7 @@
   "devDependencies": {
     "@types/react": "^18.2.66",
     "@types/react-dom": "^18.2.22",
+    "@vitejs/plugin-basic-ssl": "^1.1.0",
     "@vitejs/plugin-react": "^4.2.1",
     "typescript": "^5.2.2",
     "vite": "^5.2.0"
