@@ -59,18 +59,23 @@ import {
   DirectorMosaicLayout,
   MosaicHeaderConfig,
   MultiCamDirectorState,
-  RTC_ICE_CONFIG,
   RegionalMatchConfig,
   StreamDestinationsConfig,
   StreamQualityPreset,
+  TurnServerConfig,
   buildCameraVideoFilter,
   createCameraSignalingChannel,
+  getCustomRelayUrl,
+  getRtcIceConfig,
   hasCustomCameraImageGrading,
   isVirtualScreenSource,
   loadDirectorState,
   loadStreamDestinations,
+  loadTurnConfig,
   saveDirectorState,
   saveStreamDestinations,
+  saveTurnConfig,
+  setCustomRelayUrl,
   subscribeToDirectorState
 } from '../utils/multiCamDirector';
 import {
@@ -99,7 +104,7 @@ import {
   subscribeToOverlayProjects
 } from '../utils/liveOverlay';
 import { parseRtmpStreamInput } from '../utils/video';
-import { ObsStatusSnapshot, checkObsStatus, startObsStream, stopObsStream } from '../utils/obsControl';
+import { ObsStatusSnapshot, checkObsStatus, startObsStatusMonitor, startObsStream, stopObsStream } from '../utils/obsControl';
 
 interface MultiCamDirectorPanelProps {
   getAppBaseUrl: () => string;
@@ -1152,9 +1157,16 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
   const [directorState, setDirectorState] = useState<MultiCamDirectorState>(() =>
     loadDirectorState(currentClub.id)
   );
-  const [destinations, setDestinations] = useState<StreamDestinationsConfig>(() =>
-    loadStreamDestinations(currentClub.id)
+  const [destinations, setDestinations] = useState<StreamDestinationsConfig>(() => {
+    const loaded = loadStreamDestinations(currentClub.id);
+    const storedRelay = getCustomRelayUrl();
+    return storedRelay && !loaded.relayWsUrl ? { ...loaded, relayWsUrl: storedRelay } : loaded;
+  });
+  const [turnDraft, setTurnDraft] = useState<TurnServerConfig>(() =>
+    loadTurnConfig() || { urls: '', username: '', credential: '' }
   );
+  const [turnSavedFeedback, setTurnSavedFeedback] = useState<string | null>(null);
+  const [showAdvancedNetwork, setShowAdvancedNetwork] = useState<boolean>(false);
   const [overlayConfig, setOverlayConfig] = useState<LiveOverlayConfig>(() =>
     loadLiveOverlayConfig(currentClub.id, 'live')
   );
@@ -1245,13 +1257,16 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
   const directorStateRef = useRef<MultiCamDirectorState>(directorState);
   directorStateRef.current = directorState;
   const signalingMapRef = useRef<Record<string, CameraSignalingHandle>>({});
-  const peersMapRef = useRef<Record<string, { pc: RTCPeerConnection; sessionId: string }>>({});
+  const peersMapRef = useRef<Record<string, { pc: RTCPeerConnection; sessionId: string; pendingIce: RTCIceCandidateInit[]; graceTimer?: number; retryTimer?: number }>>({});
   const usbStreamsRef = useRef<Record<string, { deviceId: string; stream: MediaStream }>>({});
   const viewerIdRef = useRef<string>(`pc_${Math.random().toString(36).slice(2, 8)}`);
+  const cueScoreInFlightRef = useRef<boolean>(false);
 
   useEffect(() => {
     setDirectorState(loadDirectorState(currentClub.id));
-    setDestinations(loadStreamDestinations(currentClub.id));
+    const loadedDest = loadStreamDestinations(currentClub.id);
+    const storedRelay = getCustomRelayUrl();
+    setDestinations(storedRelay && !loadedDest.relayWsUrl ? { ...loadedDest, relayWsUrl: storedRelay } : loadedDest);
     setOverlayConfig(loadLiveOverlayConfig(currentClub.id, 'live'));
 
     const unsubDir = subscribeToDirectorState(currentClub.id, setDirectorState);
@@ -1351,18 +1366,49 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
     return () => window.clearInterval(t);
   }, [isAnyLiveActive]);
 
+  // Periodic OBS WebSocket status check so external OBS stop/disconnect updates UI cleanly
+  useEffect(() => {
+    if (!isObsMode) return;
+    if (!obsStatus.streaming && !obsStatus.connected && !showPlatformsModal) return;
+    return startObsStatusMonitor({
+      wsUrl: destinations.obsWsUrl,
+      password: destinations.obsWsPassword,
+      intervalMs: obsStatus.streaming ? 5000 : 10000,
+      immediate: false,
+      onStatus: (snap) => {
+        setObsStatus(snap);
+        const curDir = directorStateRef.current;
+        if (!snap.streaming && curDir.isLiveStreaming) {
+          const next = { ...curDir, isLiveStreaming: false, liveStartedAt: null };
+          setDirectorState(next);
+          saveDirectorState(currentClub.id, next, true);
+        }
+      }
+    });
+  }, [isObsMode, obsStatus.streaming, obsStatus.connected, showPlatformsModal, destinations.obsWsUrl, destinations.obsWsPassword, currentClub.id]);
+
+  const clearPeerForCamera = (camId: string) => {
+    const prev = peersMapRef.current[camId];
+    if (!prev) return;
+    if (prev.graceTimer !== undefined) window.clearTimeout(prev.graceTimer);
+    if (prev.retryTimer !== undefined) window.clearTimeout(prev.retryTimer);
+    try {
+      prev.pc.ontrack = null;
+      prev.pc.onicecandidate = null;
+      prev.pc.onconnectionstatechange = null;
+      prev.pc.close();
+    } catch { }
+    delete peersMapRef.current[camId];
+  };
+
   const setupWebRtcForCamera = (camId: string) => {
-    if (peersMapRef.current[camId]) {
-      try { peersMapRef.current[camId].pc.close(); } catch { }
-      delete peersMapRef.current[camId];
-    }
+    clearPeerForCamera(camId);
     if (signalingMapRef.current[camId]) {
       signalingMapRef.current[camId].destroy();
       delete signalingMapRef.current[camId];
     }
 
     const viewerId = viewerIdRef.current;
-    const pendingIce: RTCIceCandidateInit[] = [];
     const sig = createCameraSignalingChannel(currentClub.id, camId, {
       onSubscribed: () => sig.requestOffer(viewerId),
       onSenderOnline: () => {
@@ -1373,41 +1419,92 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
       },
       onOffer: async (sdp, sessionId, targetViewerId) => {
         if (targetViewerId !== viewerId) return;
-        if (peersMapRef.current[camId]) {
-          try { peersMapRef.current[camId].pc.close(); } catch { }
-        }
-        pendingIce.length = 0;
-        const pc = new RTCPeerConnection(RTC_ICE_CONFIG);
-        peersMapRef.current[camId] = { pc, sessionId };
+        clearPeerForCamera(camId);
+        const pc = new RTCPeerConnection(getRtcIceConfig());
+        const entry: { pc: RTCPeerConnection; sessionId: string; pendingIce: RTCIceCandidateInit[]; graceTimer?: number; retryTimer?: number } = {
+          pc,
+          sessionId,
+          pendingIce: []
+        };
+        peersMapRef.current[camId] = entry;
         setRtcStates(prev => ({ ...prev, [camId]: 'connecting' }));
 
         pc.ontrack = (ev) => {
+          if (peersMapRef.current[camId]?.pc !== pc) return;
+          if (entry.graceTimer !== undefined) {
+            window.clearTimeout(entry.graceTimer);
+            entry.graceTimer = undefined;
+          }
+          if (entry.retryTimer !== undefined) {
+            window.clearTimeout(entry.retryTimer);
+            entry.retryTimer = undefined;
+          }
           const stream = ev.streams?.[0] || new MediaStream([ev.track]);
           setRemoteStreams(prev => ({ ...prev, [camId]: stream }));
         };
 
         pc.onicecandidate = (ev) => {
-          if (ev.candidate) {
+          if (ev.candidate && peersMapRef.current[camId]?.pc === pc) {
             sig.sendIceCandidate(ev.candidate.toJSON(), 'receiver', sessionId, viewerId);
           }
         };
 
         pc.onconnectionstatechange = () => {
+          if (peersMapRef.current[camId]?.pc !== pc) return;
           const st = pc.connectionState;
           setRtcStates(prev => ({ ...prev, [camId]: st }));
-          if (st === 'failed' || st === 'disconnected' || st === 'closed') {
+          if (st === 'connected') {
+            if (entry.graceTimer !== undefined) {
+              window.clearTimeout(entry.graceTimer);
+              entry.graceTimer = undefined;
+            }
+            if (entry.retryTimer !== undefined) {
+              window.clearTimeout(entry.retryTimer);
+              entry.retryTimer = undefined;
+            }
+            return;
+          }
+          if (st === 'failed' || st === 'disconnected') {
+            try { pc.restartIce?.(); } catch { }
+            if (st === 'failed' && entry.retryTimer === undefined) {
+              entry.retryTimer = window.setTimeout(() => {
+                entry.retryTimer = undefined;
+                if (peersMapRef.current[camId]?.pc === pc && pc.connectionState !== 'connected') {
+                  signalingMapRef.current[camId]?.requestOffer(viewerId);
+                }
+              }, 1500);
+            }
+            // 5-second grace period before clearing video frame (prevents instant black screen on brief Wi-Fi drops)
+            if (entry.graceTimer === undefined) {
+              entry.graceTimer = window.setTimeout(() => {
+                entry.graceTimer = undefined;
+                if (peersMapRef.current[camId]?.pc !== pc) return;
+                if (pc.connectionState !== 'connected') {
+                  setRemoteStreams(prev => ({ ...prev, [camId]: null }));
+                  signalingMapRef.current[camId]?.requestOffer(viewerId);
+                }
+              }, 5000);
+            }
+          } else if (st === 'closed') {
+            if (entry.graceTimer !== undefined) {
+              window.clearTimeout(entry.graceTimer);
+              entry.graceTimer = undefined;
+            }
             setRemoteStreams(prev => ({ ...prev, [camId]: null }));
           }
         };
 
         try {
           await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-          for (const c of pendingIce) {
+          if (peersMapRef.current[camId]?.pc !== pc) return;
+          for (const c of entry.pendingIce) {
             try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch { }
           }
-          pendingIce.length = 0;
+          entry.pendingIce.length = 0;
           const answer = await pc.createAnswer();
+          if (peersMapRef.current[camId]?.pc !== pc) return;
           await pc.setLocalDescription(answer);
+          if (peersMapRef.current[camId]?.pc !== pc) return;
           if (pc.localDescription) {
             sig.sendAnswer(pc.localDescription, sessionId, viewerId);
           }
@@ -1421,7 +1518,7 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
         if (entry.pc.remoteDescription) {
           try { await entry.pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch { }
         } else {
-          pendingIce.push(candidate);
+          entry.pendingIce.push(candidate);
         }
       }
     });
@@ -1440,10 +1537,7 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
       if (!activeIds.has(camId)) {
         signalingMapRef.current[camId].destroy();
         delete signalingMapRef.current[camId];
-        if (peersMapRef.current[camId]) {
-          try { peersMapRef.current[camId].pc.close(); } catch { }
-          delete peersMapRef.current[camId];
-        }
+        clearPeerForCamera(camId);
         setRemoteStreams(prev => {
           const next = { ...prev };
           delete next[camId];
@@ -1457,12 +1551,28 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
         setupWebRtcForCamera(camId);
       }
     });
+
+    const autoReconnectTimer = window.setInterval(() => {
+      const viewerId = viewerIdRef.current;
+      activeIds.forEach(camId => {
+        const curPeer = peersMapRef.current[camId]?.pc;
+        if (!curPeer || curPeer.connectionState === 'failed' || curPeer.connectionState === 'closed' || curPeer.connectionState === 'disconnected') {
+          signalingMapRef.current[camId]?.requestOffer(viewerId);
+        }
+      });
+    }, 8000);
+
+    return () => {
+      window.clearInterval(autoReconnectTimer);
+    };
   }, [webrtcKey, currentClub.id]);
 
   useEffect(() => {
     return () => {
       Object.values(signalingMapRef.current).forEach(s => s.destroy());
       Object.values(peersMapRef.current).forEach(p => {
+        if (p.graceTimer !== undefined) window.clearTimeout(p.graceTimer);
+        if (p.retryTimer !== undefined) window.clearTimeout(p.retryTimer);
         try { p.pc.close(); } catch { }
       });
       Object.values(usbStreamsRef.current).forEach(u => {
@@ -1538,7 +1648,7 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
   };
 
   const handleSetSituation = (situation: DirectorLiveSituation) => {
-    if (broadcasterStatus.isStreaming && situation !== directorState.situation) {
+    if (isAnyLiveActive && situation !== directorState.situation) {
       alert("Un direct est actuellement en cours. Arrêtez d'abord le live (⏹ ARRÊTER) avant de changer de menu.");
       return;
     }
@@ -1552,6 +1662,9 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
     const next = { ...destinations, ...patch };
     setDestinations(next);
     saveStreamDestinations(currentClub.id, next);
+    if (patch.relayWsUrl !== undefined) {
+      setCustomRelayUrl(patch.relayWsUrl);
+    }
   };
 
   const handleSelectFocus = (cameraId: string) => {
@@ -1750,7 +1863,8 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
 
   const activePlatformsLabel = [
     destinations.facebookEnabled && destinations.facebookStreamKey.trim() ? 'Facebook' : null,
-    destinations.youtubeEnabled && destinations.youtubeStreamKey.trim() ? 'YouTube' : null
+    destinations.youtubeEnabled && destinations.youtubeStreamKey.trim() ? 'YouTube' : null,
+    destinations.customEnabled && destinations.customRtmpUrl.trim() && destinations.customStreamKey.trim() ? 'RTMP' : null
   ].filter(Boolean);
 
   const handleToggleIntermission = () => {
@@ -1788,6 +1902,8 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
         ...DEFAULT_LIVE_OVERLAY_CONFIG,
         images: [],
         texts: [],
+        ticker: overlayConfig.ticker,
+        sponsorCarousel: overlayConfig.sponsorCarousel,
         updatedAt: Date.now()
       };
       setOverlayConfig(blank);
@@ -1798,11 +1914,17 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
     }
     const found = overlayProjects.find(p => p.id === projectId);
     if (!found) return;
+    const projHasTicker = Boolean(found.config.ticker?.enabled || found.config.ticker?.customMessage?.trim());
+    const projHasSponsors = Boolean(
+      found.config.sponsorCarousel?.enabled || (found.config.sponsorCarousel?.logos?.length || 0) > 0
+    );
     const applied: LiveOverlayConfig = {
       ...DEFAULT_LIVE_OVERLAY_CONFIG,
       ...found.config,
       images: (found.config.images || []).map(i => ({ ...i })),
       texts: (found.config.texts || []).map(t => ({ ...t })),
+      ticker: projHasTicker ? found.config.ticker : (overlayConfig.ticker || found.config.ticker),
+      sponsorCarousel: projHasSponsors ? found.config.sponsorCarousel : (overlayConfig.sponsorCarousel || found.config.sponsorCarousel),
       updatedAt: Date.now()
     };
     setOverlayConfig(applied);
@@ -2089,6 +2211,7 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
   });
 
   const handleLoadCueScore = async (silent: boolean = false) => {
+    if (cueScoreInFlightRef.current) return;
     const latestRm = directorStateRef.current.regionalMatch || DEFAULT_REGIONAL_MATCH;
     const rawInput = (latestRm.cueScoreInput || latestRm.cueScoreTournamentId || '').trim();
     if (!rawInput) {
@@ -2098,6 +2221,7 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
       return;
     }
 
+    cueScoreInFlightRef.current = true;
     if (!silent) {
       setCueScoreLoading(true);
     }
@@ -2151,6 +2275,7 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
     } catch (err: any) {
       setCueScoreError(err?.message || 'Erreur lors de la récupération CueScore.');
     } finally {
+      cueScoreInFlightRef.current = false;
       if (!silent) {
         setCueScoreLoading(false);
       }
@@ -2275,7 +2400,7 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
           {/* Gauche : Sélecteur de situation sobre */}
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
             {(() => {
-              const isLiveLocked = broadcasterStatus.isStreaming;
+              const isLiveLocked = isAnyLiveActive;
               const lockedTitle = "Arrêtez d'abord le live en cours avant de changer de menu";
               return (
                 <div style={{
@@ -2368,6 +2493,7 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
             {renderPlatformStatusBadge('facebook')}
             {renderPlatformStatusBadge('youtube')}
+            {renderPlatformStatusBadge('custom')}
 
             {/* Bouton unifié Diffusion + Statut Relais/OBS */}
             <button
@@ -2781,6 +2907,34 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
                   );
                 })}
               </div>
+              <button
+                type="button"
+                className="btn btn-outline"
+                onClick={() => {
+                  setShowAdvancedNetwork(true);
+                  setShowPlatformsModal(true);
+                }}
+                style={{
+                  width: 'auto',
+                  height: '28px',
+                  fontSize: '0.7rem',
+                  padding: '0 8px',
+                  borderRadius: '6px',
+                  fontWeight: 700,
+                  background: (turnDraft.urls.trim() || destinations.relayWsUrl.trim() || destinations.customEnabled)
+                    ? 'rgba(56, 189, 248, 0.14)'
+                    : '#111827',
+                  borderColor: (turnDraft.urls.trim() || destinations.relayWsUrl.trim() || destinations.customEnabled)
+                    ? 'rgba(56, 189, 248, 0.5)'
+                    : 'rgba(255,255,255,0.14)',
+                  color: (turnDraft.urls.trim() || destinations.relayWsUrl.trim() || destinations.customEnabled)
+                    ? '#7DD3FC'
+                    : '#CBD5E1'
+                }}
+                title="Configurer RTMP personnalisé, Relais Cloud (wss://) et serveur TURN WebRTC"
+              >
+                🌐 Réseau / TURN
+              </button>
             </div>
 
             {/* Droite tiroir : Profil Qualité + FPS / Bitrate */}
@@ -4989,6 +5143,194 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
                   />
                 </div>
               </div>
+            </div>
+
+            {/* PARAMÈTRES AVANCÉS PLIABLES : RTMP PERSONNALISÉ, RELAIS CLOUD & SERVEUR TURN WEBRTC */}
+            <div style={{
+              background: 'rgba(255,255,255,0.025)',
+              border: '1px solid rgba(255,255,255,0.12)',
+              borderRadius: '11px',
+              overflow: 'hidden'
+            }}>
+              <button
+                type="button"
+                onClick={() => setShowAdvancedNetwork(v => !v)}
+                style={{
+                  width: '100%',
+                  background: 'transparent',
+                  border: 'none',
+                  padding: '0.6rem 0.85rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  color: '#CBD5E1',
+                  fontSize: '0.76rem',
+                  fontWeight: 800,
+                  cursor: 'pointer'
+                }}
+              >
+                <span>
+                  🌐 Options avancées : RTMP personnalisé, Relais Cloud (wss://) & Serveur TURN WebRTC
+                  {(destinations.customEnabled || destinations.relayWsUrl.trim() || turnDraft.urls.trim()) && (
+                    <span style={{ marginLeft: '8px', fontSize: '0.66rem', color: '#38BDF8', background: 'rgba(56,189,248,0.16)', padding: '1px 7px', borderRadius: '999px' }}>
+                      Actif
+                    </span>
+                  )}
+                </span>
+                {showAdvancedNetwork ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+              </button>
+
+              {showAdvancedNetwork && (
+                <div style={{
+                  padding: '0.75rem 0.85rem',
+                  borderTop: '1px solid rgba(255,255,255,0.08)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.85rem'
+                }}>
+                  {/* RTMP PERSONNALISÉ (Twitch, Kick, serveur privé) */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.76rem', fontWeight: 800, color: '#E2E8F0', cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(destinations.customEnabled)}
+                        onChange={(e) => updateDestinations({ customEnabled: e.target.checked })}
+                      />
+                      Destination RTMP personnalisée (Twitch, Kick, serveur club…)
+                    </label>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.5rem' }}>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="URL serveur RTMP(S) (ex: rtmp://live.twitch.tv/app/)"
+                        value={destinations.customRtmpUrl || ''}
+                        onChange={(e) => updateDestinations({ customRtmpUrl: e.target.value })}
+                        style={{ fontSize: '0.76rem', padding: '0.45rem 0.65rem' }}
+                      />
+                      <input
+                        type={showStreamKeys ? 'text' : 'password'}
+                        name="mcb-custom-stream-key"
+                        autoComplete="new-password"
+                        data-lpignore="true"
+                        className="input-field"
+                        placeholder="Clé de stream personnalisée"
+                        value={destinations.customStreamKey || ''}
+                        onChange={(e) => updateDestinations({ customStreamKey: e.target.value })}
+                        style={{ fontSize: '0.76rem', padding: '0.45rem 0.65rem' }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* RELAIS CLOUD RTMP (wss://) */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', paddingTop: '0.55rem', borderTop: '1px solid rgba(255,255,255,0.07)' }}>
+                    <span style={{ fontSize: '0.75rem', fontWeight: 800, color: '#7DD3FC' }}>
+                      ☁️ Relais Cloud RTMP (optionnel — sans script .bat sur le PC)
+                    </span>
+                    <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="wss://mon-relais.fly.dev/api/rtmp-relay (laisser vide = Relais PC local)"
+                        value={destinations.relayWsUrl || ''}
+                        onChange={(e) => updateDestinations({ relayWsUrl: e.target.value })}
+                        style={{ flex: '1 1 260px', fontSize: '0.76rem', padding: '0.45rem 0.65rem' }}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-outline"
+                        onClick={() => broadcasterRef.current?.checkRelayAvailability(destinations.relayWsUrl)}
+                        style={{ width: 'auto', fontSize: '0.72rem', padding: '0.4rem 0.75rem' }}
+                      >
+                        <RefreshCw size={12} /> Tester
+                      </button>
+                      {destinations.relayWsUrl && (
+                        <button
+                          type="button"
+                          className="btn btn-outline"
+                          onClick={() => updateDestinations({ relayWsUrl: '' })}
+                          style={{ width: 'auto', fontSize: '0.72rem', padding: '0.4rem 0.7rem', color: '#FCA5A5' }}
+                        >
+                          Effacer
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* SERVEUR TURN WEBRTC */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', paddingTop: '0.55rem', borderTop: '1px solid rgba(255,255,255,0.07)' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.4rem' }}>
+                      <span style={{ fontSize: '0.75rem', fontWeight: 800, color: '#FDE68A' }}>
+                        📡 Serveur TURN WebRTC (optionnel — Wi-Fi club strict / 4G)
+                      </span>
+                      {turnSavedFeedback && (
+                        <span style={{ fontSize: '0.7rem', color: '#34D399', fontWeight: 800 }}>
+                          {turnSavedFeedback}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '0.45rem' }}>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="turn:serveur.exemple.fr:3478"
+                        value={turnDraft.urls}
+                        onChange={(e) => setTurnDraft(prev => ({ ...prev, urls: e.target.value }))}
+                        style={{ fontSize: '0.75rem', padding: '0.42rem 0.6rem' }}
+                      />
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="Utilisateur TURN (optionnel)"
+                        value={turnDraft.username || ''}
+                        onChange={(e) => setTurnDraft(prev => ({ ...prev, username: e.target.value }))}
+                        style={{ fontSize: '0.75rem', padding: '0.42rem 0.6rem' }}
+                      />
+                      <input
+                        type={showStreamKeys ? 'text' : 'password'}
+                        name="mcb-turn-credential"
+                        autoComplete="new-password"
+                        data-lpignore="true"
+                        className="input-field"
+                        placeholder="Mot de passe TURN"
+                        value={turnDraft.credential || ''}
+                        onChange={(e) => setTurnDraft(prev => ({ ...prev, credential: e.target.value }))}
+                        style={{ fontSize: '0.75rem', padding: '0.42rem 0.6rem' }}
+                      />
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn btn-outline"
+                        onClick={() => {
+                          saveTurnConfig(turnDraft.urls.trim() ? turnDraft : null);
+                          Object.keys(signalingMapRef.current).forEach(camId => setupWebRtcForCamera(camId));
+                          setTurnSavedFeedback(turnDraft.urls.trim() ? '✅ TURN enregistré & caméras resynchronisées' : '✅ TURN désactivé (STUN Google)');
+                          window.setTimeout(() => setTurnSavedFeedback(null), 2600);
+                        }}
+                        style={{ width: 'auto', fontSize: '0.72rem', padding: '0.35rem 0.75rem', borderColor: 'rgba(212,175,55,0.5)', color: '#FDE68A' }}
+                      >
+                        Enregistrer TURN
+                      </button>
+                      {turnDraft.urls && (
+                        <button
+                          type="button"
+                          className="btn btn-outline"
+                          onClick={() => {
+                            const empty = { urls: '', username: '', credential: '' };
+                            setTurnDraft(empty);
+                            saveTurnConfig(null);
+                            setTurnSavedFeedback('TURN effacé');
+                            window.setTimeout(() => setTurnSavedFeedback(null), 2000);
+                          }}
+                          style={{ width: 'auto', fontSize: '0.72rem', padding: '0.35rem 0.7rem', color: '#FCA5A5' }}
+                        >
+                          Effacer TURN
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div style={{

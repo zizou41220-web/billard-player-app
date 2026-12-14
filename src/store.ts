@@ -21,6 +21,7 @@ interface AppState {
   currentClub: Club;
   currentUser: string; // The ID of the connected player (persisted per club in localStorage, '' if unset)
   isAdminActive: boolean; // True only when this device is actively running the Admin view
+  canUndoLastFinish: boolean; // True when a recent match finish/forfeit can be undone
   players: Record<string, Player>;
   tables: Record<string, Table>;
   matches: Record<string, Match>;
@@ -68,6 +69,18 @@ interface AppState {
   setTableLiveStream: (tableId: string, liveStreamUrl?: string) => void;
   setMatchLiveStream: (matchId: string, liveStreamUrl?: string) => void;
   recomputePlayerStats: () => void;
+  updateTournamentTables: (tournamentId: string, tableIds: string[]) => void;
+  forfeitMatch: (matchId: string, forfeitingPlayerId: string) => void;
+  undoLastFinishedMatch: () => { ok: boolean; message: string };
+  createFriendlyMatch: (
+    player1Id: string,
+    player2Id: string,
+    targetSets: number,
+    tableId?: string,
+    liveStreamUrl?: string
+  ) => string | null;
+  exportClubBackup: () => string;
+  importClubBackup: (jsonStr: string) => { ok: boolean; message: string };
 }
 
 import { defaultClubLogo, getClubLogoUrl } from './utils/logo';
@@ -86,6 +99,17 @@ export const setClubColumnAvailable = (available: boolean) => {
   clubColumnAvailable = available;
 };
 export const isClubColumnAvailable = () => clubColumnAvailable;
+
+type FinishUndoSnapshot = {
+  clubId: string;
+  matchId: string;
+  previousMatch: Match;
+  previousTableId?: string;
+  previousTable?: Table;
+  affectedChildMatches: Record<string, Match>;
+};
+
+let lastFinishSnapshot: FinishUndoSnapshot | null = null;
 
 const getSavedCurrentUser = (clubId: string): string => {
   if (typeof window === 'undefined') return '';
@@ -790,6 +814,7 @@ export const useStore = create<AppState>((set, get) => ({
   currentClub: initialClub,
   currentUser: getSavedCurrentUser(initialClub.id),
   isAdminActive: false,
+  canUndoLastFinish: false,
   players: initialCache.players,
   tables: initialCache.tables,
   matches: initialCache.matches,
@@ -833,11 +858,13 @@ export const useStore = create<AppState>((set, get) => ({
         }
       }
       if (clubChanged) {
+        lastFinishSnapshot = null;
         const nextCache = getClubCachedState(nextClub.id);
         return {
           currentClub: nextClub,
           currentUser: getSavedCurrentUser(nextClub.id),
           activeMatchId: null,
+          canUndoLastFinish: false,
           players: nextCache.players,
           tables: nextCache.tables,
           matches: nextCache.matches,
@@ -1826,6 +1853,16 @@ export const useStore = create<AppState>((set, get) => ({
     const winnerId = match.score1 > match.score2 ? match.player1Id : (match.score2 > match.score1 ? match.player2Id : undefined);
 
     set((state) => {
+      // Snapshot pre-finish state for Undo
+      const effectivePrevTableId =
+        match.tableId || Object.values(state.tables).find(t => t.currentMatchId === activeId)?.id;
+      const affectedChildMatches: Record<string, Match> = {};
+      const recordChildSnapshot = (childId?: string) => {
+        if (childId && state.matches[childId] && !affectedChildMatches[childId]) {
+          affectedChildMatches[childId] = { ...state.matches[childId] };
+        }
+      };
+
       // 1. Mark match as finished and explicitly remove tableId
       const newMatches = {
         ...state.matches,
@@ -1852,6 +1889,7 @@ export const useStore = create<AppState>((set, get) => ({
       }
 
       if (winnerId && targetNextId && newMatches[targetNextId]) {
+        recordChildSnapshot(targetNextId);
         let nextM = newMatches[targetNextId];
         if (match.bracketPosition !== undefined) {
           if (match.bracketPosition % 2 === 0) {
@@ -1906,6 +1944,7 @@ export const useStore = create<AppState>((set, get) => ({
         const tourMatches = Object.values(newMatches).filter(m => m.tournamentId === match.tournamentId);
         const thirdPlaceMatch = tourMatches.find(m => m.stage === 'third_place' || m.id.includes('_third_place_'));
         if (loserId && thirdPlaceMatch && newMatches[thirdPlaceMatch.id]) {
+          recordChildSnapshot(thirdPlaceMatch.id);
           let tpM = newMatches[thirdPlaceMatch.id];
           if (match.bracketPosition === 0) {
             tpM = { ...tpM, player1Id: loserId };
@@ -1940,6 +1979,7 @@ export const useStore = create<AppState>((set, get) => ({
 
       // Progression du perdant vers le Losers Bracket (Double KO)
       if (match.loserMatchId && newMatches[match.loserMatchId]) {
+        recordChildSnapshot(match.loserMatchId);
         const loserId = (winnerId === match.player1Id) ? match.player2Id : match.player1Id;
         let loserM = newMatches[match.loserMatchId];
         if (match.bracketPosition !== undefined && match.bracketType === 'winner' && match.stage !== 'semi') {
@@ -2067,10 +2107,22 @@ export const useStore = create<AppState>((set, get) => ({
 
       const updatedPlayers = computeAllPlayersStats(state.players, dispatchedMatches, dispatchedTournaments);
 
+      lastFinishSnapshot = {
+        clubId: state.currentClub.id,
+        matchId: activeId,
+        previousMatch: { ...match },
+        previousTableId: effectivePrevTableId,
+        previousTable: effectivePrevTableId && state.tables[effectivePrevTableId]
+          ? { ...state.tables[effectivePrevTableId] }
+          : undefined,
+        affectedChildMatches
+      };
+
       return {
         matches: dispatchedMatches,
         tables: dispatchedTables,
         players: updatedPlayers,
+        canUndoLastFinish: true,
         ...(dispatchedTournaments !== state.tournaments ? { tournaments: dispatchedTournaments } : {}),
         activeMatchId: state.activeMatchId === activeId ? null : state.activeMatchId
       };
@@ -2774,6 +2826,535 @@ export const useStore = create<AppState>((set, get) => ({
       const updatedPlayers = computeAllPlayersStats(state.players, state.matches, state.tournaments);
       return { players: updatedPlayers };
     });
+  },
+
+  updateTournamentTables: (tournamentId, tableIds) => {
+    set((state) => {
+      const tournament = state.tournaments[tournamentId];
+      if (!tournament) return state;
+
+      const cleanTableIds = Array.from(new Set((tableIds || []).filter(id => Boolean(state.tables[id]))));
+      const prevTableIds = tournament.settings?.tableIds || [];
+      const removedTableIds = prevTableIds.filter(id => !cleanTableIds.includes(id));
+
+      const newTables = { ...state.tables };
+      const newMatches = { ...state.matches };
+
+      // Libérer proprement toute table retirée dont le match assigné est encore 'pending' (sans supprimer le match)
+      removedTableIds.forEach(tId => {
+        const tbl = newTables[tId];
+        if (tbl?.currentMatchId) {
+          const curM = newMatches[tbl.currentMatchId];
+          if (curM && curM.tournamentId === tournamentId && curM.status === 'pending') {
+            newMatches[curM.id] = { ...curM, tableId: undefined };
+            newTables[tId] = { ...tbl, status: 'free', currentMatchId: undefined };
+          }
+        }
+        Object.values(newMatches).forEach(m => {
+          if (m.tournamentId === tournamentId && m.tableId === tId && m.status === 'pending') {
+            newMatches[m.id] = { ...m, tableId: undefined };
+          }
+        });
+      });
+
+      const updatedTournaments: Record<string, Tournament> = {
+        ...state.tournaments,
+        [tournamentId]: {
+          ...tournament,
+          settings: {
+            ...(tournament.settings || ({} as TournamentSettings)),
+            tableIds: cleanTableIds
+          }
+        }
+      };
+
+      if (state.isAdminActive) {
+        const { tables: dispatchedTables, matches: dispatchedMatches, tournaments: dispatchedTournaments } =
+          dispatchTournamentMatches(newTables, newMatches, updatedTournaments, tournamentId, state.players);
+        return {
+          tables: dispatchedTables,
+          matches: dispatchedMatches,
+          tournaments: dispatchedTournaments
+        };
+      }
+
+      return {
+        tables: newTables,
+        matches: newMatches,
+        tournaments: updatedTournaments
+      };
+    });
+  },
+
+  forfeitMatch: (matchId, forfeitingPlayerId) => {
+    set((state) => {
+      const match = state.matches[matchId];
+      if (!match || match.status === 'finished') return state;
+      if (forfeitingPlayerId !== match.player1Id && forfeitingPlayerId !== match.player2Id) return state;
+
+      const winnerId = forfeitingPlayerId === match.player1Id ? match.player2Id : match.player1Id;
+      if (!winnerId) return state;
+
+      const tour = match.tournamentId ? state.tournaments[match.tournamentId] : undefined;
+      const rules = getMatchScoringRules(match, tour, state.players);
+      const winScore = Math.max(1, match.targetSets || rules.maxSets || 1);
+      const score1 = winnerId === match.player1Id ? winScore : 0;
+      const score2 = winnerId === match.player2Id ? winScore : 0;
+
+      const effectivePrevTableId =
+        match.tableId || Object.values(state.tables).find(t => t.currentMatchId === matchId)?.id;
+      const affectedChildMatches: Record<string, Match> = {};
+      const recordChildSnapshot = (childId?: string) => {
+        if (childId && state.matches[childId] && !affectedChildMatches[childId]) {
+          affectedChildMatches[childId] = { ...state.matches[childId] };
+        }
+      };
+
+      const finishedMatch: Match = {
+        ...match,
+        score1,
+        score2,
+        status: 'finished',
+        endTime: Date.now(),
+        winnerId,
+        forfeitPlayerId: forfeitingPlayerId,
+        tableId: undefined
+      };
+
+      const newMatches: Record<string, Match> = {
+        ...state.matches,
+        [matchId]: finishedMatch
+      };
+
+      // Avancement du vainqueur (simple KO & Double KO)
+      let targetNextId = match.nextMatchId;
+      if (
+        !targetNextId &&
+        match.tournamentId &&
+        !match.bracketType &&
+        state.tournaments[match.tournamentId]?.format !== 'double_ko_bracket'
+      ) {
+        const tourMatches = Object.values(newMatches).filter(m => m.tournamentId === match.tournamentId);
+        if (match.stage === 'quarter') {
+          const semiPos = (match.bracketPosition !== undefined && match.bracketPosition >= 2) ? 1 : 0;
+          const semiMatch = tourMatches.find(m => (m.stage === 'semi' || m.id.includes('_semi_')) && m.bracketPosition === semiPos);
+          if (semiMatch) targetNextId = semiMatch.id;
+        } else if (match.stage === 'semi') {
+          const finalMatch = tourMatches.find(m => (m.stage === 'final' || m.id.includes('_final_')) && !m.id.includes('_third_place_'));
+          if (finalMatch) targetNextId = finalMatch.id;
+        }
+      }
+
+      if (targetNextId && newMatches[targetNextId]) {
+        recordChildSnapshot(targetNextId);
+        let nextM = newMatches[targetNextId];
+        if (match.bracketPosition !== undefined) {
+          if (match.bracketPosition % 2 === 0) {
+            nextM = { ...nextM, player1Id: winnerId };
+          } else {
+            nextM = { ...nextM, player2Id: winnerId };
+          }
+        } else {
+          if (!nextM.player1Id) {
+            nextM = { ...nextM, player1Id: winnerId };
+          } else if (!nextM.player2Id) {
+            nextM = { ...nextM, player2Id: winnerId };
+          }
+        }
+
+        if (nextM.player1Id && nextM.player2Id && nextM.status === 'pending') {
+          const nextStage = nextM.stage || (nextM.id.includes('_final_') ? 'final' : undefined);
+          const { handicap: finalH } = getPhaseRules(tour?.settings, nextStage);
+          const p1Level = state.players[nextM.player1Id]?.level;
+          const p2Level = state.players[nextM.player2Id]?.level;
+          const targetSets = resolveDuelTargetSets(p1Level, p2Level, tour?.settings, true, nextStage);
+          const maxH = Math.max(0, targetSets - 1);
+          const { h1, h2 } = getMatchHandicap(p1Level, p2Level, finalH, maxH);
+          nextM = {
+            ...nextM,
+            targetSets,
+            score1: h1,
+            score2: h2,
+            handicapP1: h1 > 0 ? h1 : undefined,
+            handicapP2: h2 > 0 ? h2 : undefined
+          };
+        }
+        newMatches[targetNextId] = nextM;
+      }
+
+      // Petite Finale en élimination directe
+      if (
+        match.stage === 'semi' &&
+        match.tournamentId &&
+        !match.bracketType &&
+        state.tournaments[match.tournamentId]?.format !== 'double_ko_bracket'
+      ) {
+        const tourMatches = Object.values(newMatches).filter(m => m.tournamentId === match.tournamentId);
+        const thirdPlaceMatch = tourMatches.find(m => m.stage === 'third_place' || m.id.includes('_third_place_'));
+        if (thirdPlaceMatch && newMatches[thirdPlaceMatch.id]) {
+          recordChildSnapshot(thirdPlaceMatch.id);
+          let tpM = newMatches[thirdPlaceMatch.id];
+          if (match.bracketPosition === 0) {
+            tpM = { ...tpM, player1Id: forfeitingPlayerId };
+          } else {
+            tpM = { ...tpM, player2Id: forfeitingPlayerId };
+          }
+          if (tpM.player1Id && tpM.player2Id && tpM.status === 'pending') {
+            const { handicap: finalH } = getPhaseRules(tour?.settings, 'third_place');
+            const p1Level = state.players[tpM.player1Id]?.level;
+            const p2Level = state.players[tpM.player2Id]?.level;
+            const targetSets = resolveDuelTargetSets(p1Level, p2Level, tour?.settings, true, 'third_place');
+            const maxH = Math.max(0, targetSets - 1);
+            const { h1, h2 } = getMatchHandicap(p1Level, p2Level, finalH, maxH);
+            tpM = {
+              ...tpM,
+              targetSets,
+              score1: h1,
+              score2: h2,
+              handicapP1: h1 > 0 ? h1 : undefined,
+              handicapP2: h2 > 0 ? h2 : undefined
+            };
+          }
+          newMatches[thirdPlaceMatch.id] = tpM;
+        }
+      }
+
+      // Losers Bracket (Double KO)
+      if (match.loserMatchId && newMatches[match.loserMatchId]) {
+        recordChildSnapshot(match.loserMatchId);
+        let loserM = newMatches[match.loserMatchId];
+        if (match.bracketPosition !== undefined && match.bracketType === 'winner' && match.stage !== 'semi') {
+          if (match.bracketPosition % 2 === 0) {
+            loserM = { ...loserM, player1Id: forfeitingPlayerId };
+          } else {
+            loserM = { ...loserM, player2Id: forfeitingPlayerId };
+          }
+        } else {
+          if (!loserM.player1Id || loserM.player1Id === forfeitingPlayerId) {
+            loserM = { ...loserM, player1Id: forfeitingPlayerId };
+          } else if (!loserM.player2Id || loserM.player2Id === forfeitingPlayerId) {
+            loserM = { ...loserM, player2Id: forfeitingPlayerId };
+          }
+        }
+
+        if (loserM.player1Id && loserM.player2Id && loserM.status === 'pending') {
+          const { handicap: finalH } = getPhaseRules(tour?.settings, loserM.stage);
+          const p1Level = state.players[loserM.player1Id]?.level;
+          const p2Level = state.players[loserM.player2Id]?.level;
+          const targetSets = resolveDuelTargetSets(p1Level, p2Level, tour?.settings, true, loserM.stage);
+          const maxH = Math.max(0, targetSets - 1);
+          const { h1, h2 } = getMatchHandicap(p1Level, p2Level, finalH, maxH);
+          loserM = {
+            ...loserM,
+            targetSets,
+            score1: h1,
+            score2: h2,
+            handicapP1: h1 > 0 ? h1 : undefined,
+            handicapP2: h2 > 0 ? h2 : undefined
+          };
+        }
+        newMatches[match.loserMatchId] = loserM;
+      }
+
+      // Libérer le billard associé
+      const newTables = { ...state.tables };
+      Object.keys(newTables).forEach(tId => {
+        if (newTables[tId].currentMatchId === matchId || (effectivePrevTableId && tId === effectivePrevTableId)) {
+          newTables[tId] = { ...newTables[tId], status: 'free', currentMatchId: undefined };
+        }
+      });
+
+      const { tables: dispatchedTables, matches: dispatchedMatches, tournaments: dispatchedTournaments } =
+        dispatchTournamentMatches(newTables, newMatches, state.tournaments, match.tournamentId, state.players);
+
+      const updatedPlayers = computeAllPlayersStats(state.players, dispatchedMatches, dispatchedTournaments);
+
+      lastFinishSnapshot = {
+        clubId: state.currentClub.id,
+        matchId,
+        previousMatch: { ...match },
+        previousTableId: effectivePrevTableId,
+        previousTable: effectivePrevTableId && state.tables[effectivePrevTableId]
+          ? { ...state.tables[effectivePrevTableId] }
+          : undefined,
+        affectedChildMatches
+      };
+
+      return {
+        matches: dispatchedMatches,
+        tables: dispatchedTables,
+        players: updatedPlayers,
+        canUndoLastFinish: true,
+        ...(dispatchedTournaments !== state.tournaments ? { tournaments: dispatchedTournaments } : {}),
+        activeMatchId: state.activeMatchId === matchId ? null : state.activeMatchId
+      };
+    });
+  },
+
+  undoLastFinishedMatch: () => {
+    const state = get();
+    const snapshot = lastFinishSnapshot;
+    if (!snapshot || snapshot.clubId !== state.currentClub.id) {
+      if (state.canUndoLastFinish) set({ canUndoLastFinish: false });
+      return { ok: false, message: 'Aucune validation récente à annuler.' };
+    }
+
+    const currentMatch = state.matches[snapshot.matchId];
+    if (!currentMatch) {
+      lastFinishSnapshot = null;
+      set({ canUndoLastFinish: false });
+      return { ok: false, message: 'Le match à annuler est introuvable.' };
+    }
+
+    // Vérifier qu'aucun match enfant affecté n'a déjà démarré ou reçu un score réel
+    for (const childId of Object.keys(snapshot.affectedChildMatches)) {
+      const curChild = state.matches[childId];
+      if (!curChild) continue;
+      const baseH1 = curChild.handicapP1 || 0;
+      const baseH2 = curChild.handicapP2 || 0;
+      const hasScoreBeyondHandicap = curChild.score1 > baseH1 || curChild.score2 > baseH2;
+      if (curChild.status === 'finished' || curChild.status === 'playing' || hasScoreBeyondHandicap) {
+        return {
+          ok: false,
+          message: 'Impossible d\'annuler : un match du tour suivant a déjà commencé ou été scoré.'
+        };
+      }
+    }
+
+    let restoredToTable = false;
+    set((s) => {
+      const nextMatches: Record<string, Match> = { ...s.matches };
+      const nextTables: Record<string, Table> = { ...s.tables };
+
+      // 1. Restaurer les slots des matchs enfants affectés (et libérer une table si l'enfant venait d'être assigné)
+      Object.entries(snapshot.affectedChildMatches).forEach(([childId, prevChild]) => {
+        const curChild = nextMatches[childId];
+        if (curChild?.tableId && nextTables[curChild.tableId]?.currentMatchId === childId) {
+          nextTables[curChild.tableId] = {
+            ...nextTables[curChild.tableId],
+            status: 'free',
+            currentMatchId: undefined
+          };
+        }
+        nextMatches[childId] = { ...prevChild };
+      });
+
+      // 2. Restaurer le match : 'playing' sur sa table si libre, sinon 'pending' sans table
+      const prevTId = snapshot.previousTableId;
+      const canReoccupyPrevTable = Boolean(prevTId && nextTables[prevTId] && nextTables[prevTId].status === 'free');
+      restoredToTable = canReoccupyPrevTable;
+
+      nextMatches[snapshot.matchId] = {
+        ...snapshot.previousMatch,
+        status: canReoccupyPrevTable ? 'playing' : 'pending',
+        tableId: canReoccupyPrevTable ? prevTId : undefined,
+        endTime: undefined,
+        winnerId: undefined,
+        forfeitPlayerId: undefined
+      };
+
+      if (canReoccupyPrevTable && prevTId) {
+        nextTables[prevTId] = {
+          ...nextTables[prevTId],
+          status: 'occupied',
+          currentMatchId: snapshot.matchId
+        };
+      }
+
+      const updatedPlayers = computeAllPlayersStats(s.players, nextMatches, s.tournaments);
+      lastFinishSnapshot = null;
+
+      return {
+        matches: nextMatches,
+        tables: nextTables,
+        players: updatedPlayers,
+        canUndoLastFinish: false
+      };
+    });
+
+    return {
+      ok: true,
+      message: restoredToTable
+        ? 'Dernière validation annulée et match replacé sur son billard.'
+        : 'Dernière validation annulée (match remis en file car le billard est occupé).'
+    };
+  },
+
+  createFriendlyMatch: (player1Id, player2Id, targetSets, tableId, liveStreamUrl) => {
+    const state = get();
+    if (!player1Id || !player2Id || player1Id === player2Id) return null;
+    if (!state.players[player1Id] || !state.players[player2Id]) return null;
+
+    const cleanTarget = Math.max(1, Math.round(targetSets || 3));
+    const matchId = `m_friendly_${cleanTarget}_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const trimmedStream = liveStreamUrl?.trim() || undefined;
+
+    set((s) => {
+      const requestedTable = tableId ? s.tables[tableId] : undefined;
+      const effectiveTableId = requestedTable && requestedTable.status === 'free' ? requestedTable.id : undefined;
+      const resolvedStream = trimmedStream || (effectiveTableId ? s.tables[effectiveTableId]?.liveStreamUrl : undefined);
+
+      const newMatch: Match = {
+        id: matchId,
+        clubId: s.currentClub.id,
+        tableId: effectiveTableId,
+        player1Id,
+        player2Id,
+        targetSets: cleanTarget,
+        score1: 0,
+        score2: 0,
+        status: 'playing',
+        startTime: Date.now(),
+        isFriendly: true,
+        ...(resolvedStream ? { liveStreamUrl: resolvedStream } : {})
+      };
+
+      return {
+        matches: {
+          ...s.matches,
+          [matchId]: newMatch
+        },
+        ...(effectiveTableId && s.tables[effectiveTableId]
+          ? {
+              tables: {
+                ...s.tables,
+                [effectiveTableId]: {
+                  ...s.tables[effectiveTableId],
+                  status: 'occupied' as const,
+                  currentMatchId: matchId
+                }
+              }
+            }
+          : {}),
+        activeMatchId: matchId
+      };
+    });
+
+    return matchId;
+  },
+
+  exportClubBackup: () => {
+    const state = get();
+    const payload = {
+      version: '1.0',
+      exportedAt: new Date().toISOString(),
+      club: state.currentClub,
+      players: state.players,
+      tables: state.tables,
+      tournaments: state.tournaments,
+      matches: state.matches
+    };
+    return JSON.stringify(payload, null, 2);
+  },
+
+  importClubBackup: (jsonStr) => {
+    let parsed: any;
+    try {
+      parsed = JSON.parse(jsonStr);
+    } catch {
+      return { ok: false, message: 'Fichier JSON invalide ou corrompu.' };
+    }
+
+    const isPlainRecord = (val: unknown): val is Record<string, any> =>
+      Boolean(val && typeof val === 'object' && !Array.isArray(val));
+
+    if (
+      !isPlainRecord(parsed) ||
+      !isPlainRecord(parsed.players) ||
+      !isPlainRecord(parsed.tables) ||
+      !isPlainRecord(parsed.tournaments) ||
+      !isPlainRecord(parsed.matches)
+    ) {
+      return {
+        ok: false,
+        message: 'Structure de sauvegarde invalide (players, tables, tournaments et matches requis).'
+      };
+    }
+
+    const targetClubId = get().currentClub.id;
+    const importedPlayers: Record<string, Player> = {};
+    for (const [id, rawP] of Object.entries(parsed.players)) {
+      if (!isPlainRecord(rawP) || typeof rawP.name !== 'string') {
+        return { ok: false, message: `Données joueur invalides (${id}).` };
+      }
+      const pId = typeof rawP.id === 'string' && rawP.id ? rawP.id : id;
+      importedPlayers[pId] = {
+        ...(rawP as Player),
+        id: pId,
+        clubId: targetClubId,
+        stats: rawP.stats || createDefaultPlayerStats()
+      };
+    }
+
+    const importedTables: Record<string, Table> = {};
+    for (const [id, rawT] of Object.entries(parsed.tables)) {
+      if (!isPlainRecord(rawT) || typeof rawT.number !== 'number') {
+        return { ok: false, message: `Données billard invalides (${id}).` };
+      }
+      const tId = typeof rawT.id === 'string' && rawT.id ? rawT.id : id;
+      importedTables[tId] = {
+        ...(rawT as Table),
+        id: tId,
+        clubId: targetClubId,
+        status: rawT.status === 'occupied' ? 'occupied' : 'free'
+      };
+    }
+
+    const importedTournaments: Record<string, Tournament> = {};
+    for (const [id, rawTour] of Object.entries(parsed.tournaments)) {
+      if (!isPlainRecord(rawTour) || typeof rawTour.name !== 'string') {
+        return { ok: false, message: `Données tournoi invalides (${id}).` };
+      }
+      const tourId = typeof rawTour.id === 'string' && rawTour.id ? rawTour.id : id;
+      importedTournaments[tourId] = {
+        ...(rawTour as Tournament),
+        id: tourId,
+        clubId: targetClubId,
+        participants: Array.isArray(rawTour.participants) ? rawTour.participants : [],
+        matches: Array.isArray(rawTour.matches) ? rawTour.matches : []
+      };
+    }
+
+    const importedMatches: Record<string, Match> = {};
+    for (const [id, rawM] of Object.entries(parsed.matches)) {
+      if (
+        !isPlainRecord(rawM) ||
+        (rawM.status !== 'pending' && rawM.status !== 'playing' && rawM.status !== 'finished')
+      ) {
+        return { ok: false, message: `Données match invalides (${id}).` };
+      }
+      const mId = typeof rawM.id === 'string' && rawM.id ? rawM.id : id;
+      importedMatches[mId] = {
+        ...(rawM as Match),
+        id: mId,
+        clubId: targetClubId,
+        score1: Number(rawM.score1) || 0,
+        score2: Number(rawM.score2) || 0,
+        startTime: Number(rawM.startTime) || Date.now()
+      };
+    }
+
+    const computedPlayers = computeAllPlayersStats(importedPlayers, importedMatches, importedTournaments);
+    lastFinishSnapshot = null;
+
+    set((state) => ({
+      currentClub: {
+        ...state.currentClub,
+        name: typeof parsed.club?.name === 'string' && parsed.club.name.trim() ? parsed.club.name.trim() : state.currentClub.name,
+        logoUrl: typeof parsed.club?.logoUrl === 'string' && parsed.club.logoUrl ? parsed.club.logoUrl : state.currentClub.logoUrl
+      },
+      players: computedPlayers,
+      tables: importedTables,
+      tournaments: importedTournaments,
+      matches: importedMatches,
+      activeMatchId: null,
+      canUndoLastFinish: false
+    }));
+
+    return {
+      ok: true,
+      message: `Sauvegarde restaurée (${Object.keys(computedPlayers).length} joueurs, ${Object.keys(importedTables).length} billards, ${Object.keys(importedTournaments).length} tournois, ${Object.keys(importedMatches).length} matchs).`
+    };
   }
 }));
 

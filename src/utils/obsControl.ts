@@ -179,3 +179,42 @@ export async function startObsStream(wsUrl?: string, password?: string): Promise
 export async function stopObsStream(wsUrl?: string, password?: string): Promise<void> {
   await callObsWebSocket(wsUrl, password, 'StopStream', 3500);
 }
+
+/**
+ * Démarre une vérification périodique légère (anti-chevauchement) de l'état OBS WebSocket
+ * afin de détecter si OBS est fermé ou si le stream est arrêté manuellement dans OBS.
+ */
+export function startObsStatusMonitor(opts: {
+  wsUrl?: string;
+  password?: string;
+  intervalMs?: number;
+  immediate?: boolean;
+  onStatus: (snapshot: ObsStatusSnapshot) => void;
+}): () => void {
+  let stopped = false;
+  let inFlight = false;
+  const intervalMs = Math.max(2000, opts.intervalMs ?? 5000);
+
+  const poll = async () => {
+    if (stopped || inFlight) return;
+    inFlight = true;
+    try {
+      const snap = await checkObsStatus(opts.wsUrl, opts.password);
+      if (!stopped) {
+        opts.onStatus(snap);
+      }
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  if (opts.immediate !== false) {
+    poll();
+  }
+  const timer = window.setInterval(poll, intervalMs);
+
+  return () => {
+    stopped = true;
+    window.clearInterval(timer);
+  };
+}

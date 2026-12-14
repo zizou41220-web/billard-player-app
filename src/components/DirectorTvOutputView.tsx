@@ -6,9 +6,9 @@ import {
   DEFAULT_MOSAIC_HEADER,
   DirectorCameraSlot,
   MultiCamDirectorState,
-  RTC_ICE_CONFIG,
   buildCameraVideoFilter,
   createCameraSignalingChannel,
+  getRtcIceConfig,
   isVirtualScreenSource,
   loadDirectorState,
   saveDirectorState,
@@ -142,65 +142,80 @@ const DirectorVideoElement: React.FC<{
     );
   }
 
+  const normalizedRot = (((slot.rotation || 0) % 360) + 360) % 360;
+  const isQuarterTurn = normalizedRot === 90 || normalizedRot === 270;
+  const mediaBoxStyle: React.CSSProperties = isQuarterTurn
+    ? {
+        position: 'absolute',
+        top: '50%',
+        left: '50%',
+        width: '100cqh',
+        height: '100cqw',
+        transform: `translate(-50%, -50%) rotate(${normalizedRot}deg) scale(${slot.zoom || 1})`,
+        transformOrigin: 'center center',
+        transition: 'transform 0.2s ease'
+      }
+    : {
+        position: 'absolute',
+        inset: 0,
+        width: '100%',
+        height: '100%',
+        transform: `rotate(${normalizedRot}deg) scale(${slot.zoom || 1})`,
+        transformOrigin: 'center center',
+        transition: 'transform 0.2s ease'
+      };
+
   if (slot.sourceType === 'vdo') {
     return (
-      <iframe
-        ref={iframeRef}
-        src={`https://vdo.ninja/?view=${encodeURIComponent(slot.vdoRoom || `MCB_${currentClub.id}_${slot.id}`)}&cleanoutput&autoplay&muted`}
-        allow="autoplay; camera; microphone; fullscreen"
-        style={{
-          position: 'absolute',
-          inset: 0,
-          width: '100%',
-          height: '100%',
-          border: 'none',
-          transform: `rotate(${slot.rotation || 0}deg) scale(${slot.zoom || 1})`
-        }}
-        title={slot.name}
-      />
+      <div style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', overflow: 'hidden', containerType: 'size', zIndex: 0 }}>
+        <iframe
+          ref={iframeRef}
+          src={`https://vdo.ninja/?view=${encodeURIComponent(slot.vdoRoom || `MCB_${currentClub.id}_${slot.id}`)}&cleanoutput&autoplay&muted`}
+          allow="autoplay; camera; microphone; fullscreen"
+          style={{
+            ...mediaBoxStyle,
+            border: 'none'
+          }}
+          title={slot.name}
+        />
+      </div>
     );
   }
 
   if (slot.sourceType === 'external' && slot.externalUrl) {
     return (
-      <iframe
-        ref={iframeRef}
-        src={formatEmbedVideoUrl(slot.externalUrl)}
-        allow="autoplay; encrypted-media; picture-in-picture"
-        allowFullScreen
-        style={{
-          position: 'absolute',
-          inset: 0,
-          width: '100%',
-          height: '100%',
-          border: 'none',
-          transform: `rotate(${slot.rotation || 0}deg) scale(${slot.zoom || 1})`
-        }}
-        title={slot.name}
-      />
+      <div style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', overflow: 'hidden', containerType: 'size', zIndex: 0 }}>
+        <iframe
+          ref={iframeRef}
+          src={formatEmbedVideoUrl(slot.externalUrl)}
+          allow="autoplay; encrypted-media; picture-in-picture"
+          allowFullScreen
+          style={{
+            ...mediaBoxStyle,
+            border: 'none'
+          }}
+          title={slot.name}
+        />
+      </div>
     );
   }
 
   const videoFilter = buildCameraVideoFilter(slot);
 
   return (
-    <video
-      ref={videoRef}
-      autoPlay
-      playsInline
-      muted={!unmuteAudio}
-      style={{
-        position: 'absolute',
-        inset: 0,
-        width: '100%',
-        height: '100%',
-        objectFit: slot.fillMode === 'contain' ? 'contain' : 'cover',
-        transform: `rotate(${slot.rotation || 0}deg) scale(${slot.zoom || 1})`,
-        transformOrigin: 'center center',
-        filter: videoFilter !== 'none' ? videoFilter : undefined,
-        transition: 'transform 0.2s ease'
-      }}
-    />
+    <div style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', overflow: 'hidden', containerType: 'size', zIndex: 0 }}>
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        muted={!unmuteAudio}
+        style={{
+          ...mediaBoxStyle,
+          objectFit: slot.fillMode === 'contain' ? 'contain' : 'cover',
+          filter: videoFilter !== 'none' ? videoFilter : undefined
+        }}
+      />
+    </div>
   );
 };
 
@@ -501,7 +516,7 @@ export const DirectorTvOutputView: React.FC<DirectorTvOutputViewProps> = ({ onEx
 
   const viewerIdRef = useRef<string>(`tv_${Math.random().toString(36).slice(2, 8)}`);
   const signalingRef = useRef<Record<string, CameraSignalingHandle>>({});
-  const peersRef = useRef<Record<string, { pc: RTCPeerConnection; sessionId: string }>>({});
+  const peersRef = useRef<Record<string, { pc: RTCPeerConnection; sessionId: string; pendingIce: RTCIceCandidateInit[]; graceTimer?: number; retryTimer?: number }>>({});
   const usbRef = useRef<Record<string, { deviceId: string; stream: MediaStream }>>({});
 
   useEffect(() => {
@@ -522,21 +537,31 @@ export const DirectorTvOutputView: React.FC<DirectorTvOutputViewProps> = ({ onEx
 
   useEffect(() => {
     const active = new Set(webrtcIds ? webrtcIds.split(',') : []);
+    const clearPeerEntry = (camId: string) => {
+      const prev = peersRef.current[camId];
+      if (!prev) return;
+      if (prev.graceTimer !== undefined) window.clearTimeout(prev.graceTimer);
+      if (prev.retryTimer !== undefined) window.clearTimeout(prev.retryTimer);
+      try {
+        prev.pc.ontrack = null;
+        prev.pc.onicecandidate = null;
+        prev.pc.onconnectionstatechange = null;
+        prev.pc.close();
+      } catch {}
+      delete peersRef.current[camId];
+    };
+
     Object.keys(signalingRef.current).forEach(camId => {
       if (!active.has(camId)) {
         signalingRef.current[camId].destroy();
         delete signalingRef.current[camId];
-        if (peersRef.current[camId]) {
-          try { peersRef.current[camId].pc.close(); } catch {}
-          delete peersRef.current[camId];
-        }
+        clearPeerEntry(camId);
       }
     });
 
     active.forEach(camId => {
       if (signalingRef.current[camId]) return;
       const viewerId = viewerIdRef.current;
-      const pendingIce: RTCIceCandidateInit[] = [];
       const sig = createCameraSignalingChannel(currentClub.id, camId, {
         onSubscribed: () => sig.requestOffer(viewerId),
         onSenderOnline: () => {
@@ -545,27 +570,87 @@ export const DirectorTvOutputView: React.FC<DirectorTvOutputViewProps> = ({ onEx
         },
         onOffer: async (sdp, sessionId, targetViewerId) => {
           if (targetViewerId !== viewerId) return;
-          if (peersRef.current[camId]) {
-            try { peersRef.current[camId].pc.close(); } catch {}
-          }
-          pendingIce.length = 0;
-          const pc = new RTCPeerConnection(RTC_ICE_CONFIG);
-          peersRef.current[camId] = { pc, sessionId };
+          clearPeerEntry(camId);
+          const pc = new RTCPeerConnection(getRtcIceConfig());
+          const entry: { pc: RTCPeerConnection; sessionId: string; pendingIce: RTCIceCandidateInit[]; graceTimer?: number; retryTimer?: number } = {
+            pc,
+            sessionId,
+            pendingIce: []
+          };
+          peersRef.current[camId] = entry;
+
           pc.ontrack = (ev) => {
+            if (peersRef.current[camId]?.pc !== pc) return;
+            if (entry.graceTimer !== undefined) {
+              window.clearTimeout(entry.graceTimer);
+              entry.graceTimer = undefined;
+            }
+            if (entry.retryTimer !== undefined) {
+              window.clearTimeout(entry.retryTimer);
+              entry.retryTimer = undefined;
+            }
             const s = ev.streams?.[0] || new MediaStream([ev.track]);
             setRemoteStreams(prev => ({ ...prev, [camId]: s }));
           };
           pc.onicecandidate = (ev) => {
-            if (ev.candidate) sig.sendIceCandidate(ev.candidate.toJSON(), 'receiver', sessionId, viewerId);
+            if (ev.candidate && peersRef.current[camId]?.pc === pc) {
+              sig.sendIceCandidate(ev.candidate.toJSON(), 'receiver', sessionId, viewerId);
+            }
           };
+          pc.onconnectionstatechange = () => {
+            if (peersRef.current[camId]?.pc !== pc) return;
+            const st = pc.connectionState;
+            if (st === 'connected') {
+              if (entry.graceTimer !== undefined) {
+                window.clearTimeout(entry.graceTimer);
+                entry.graceTimer = undefined;
+              }
+              if (entry.retryTimer !== undefined) {
+                window.clearTimeout(entry.retryTimer);
+                entry.retryTimer = undefined;
+              }
+              return;
+            }
+            if (st === 'disconnected' || st === 'failed') {
+              try { pc.restartIce?.(); } catch {}
+              if (st === 'failed' && entry.retryTimer === undefined) {
+                entry.retryTimer = window.setTimeout(() => {
+                  entry.retryTimer = undefined;
+                  if (peersRef.current[camId]?.pc === pc && pc.connectionState !== 'connected') {
+                    signalingRef.current[camId]?.requestOffer(viewerId);
+                  }
+                }, 1500);
+              }
+              if (entry.graceTimer === undefined) {
+                entry.graceTimer = window.setTimeout(() => {
+                  entry.graceTimer = undefined;
+                  if (peersRef.current[camId]?.pc !== pc) return;
+                  if (pc.connectionState !== 'connected') {
+                    setRemoteStreams(prev => ({ ...prev, [camId]: null }));
+                    signalingRef.current[camId]?.requestOffer(viewerId);
+                  }
+                }, 5000);
+              }
+            } else if (st === 'closed') {
+              if (entry.graceTimer !== undefined) {
+                window.clearTimeout(entry.graceTimer);
+                entry.graceTimer = undefined;
+              }
+              setRemoteStreams(prev => ({ ...prev, [camId]: null }));
+            }
+          };
+
           try {
             await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-            for (const c of pendingIce) {
+            if (peersRef.current[camId]?.pc !== pc) return;
+            for (const c of entry.pendingIce) {
               try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch {}
             }
-            pendingIce.length = 0;
+            entry.pendingIce.length = 0;
             const ans = await pc.createAnswer();
+            if (peersRef.current[camId]?.pc !== pc) return;
             await pc.setLocalDescription(ans);
+            if (peersRef.current[camId]?.pc !== pc) return;
             if (pc.localDescription) sig.sendAnswer(pc.localDescription, sessionId, viewerId);
           } catch {}
         },
@@ -575,12 +660,26 @@ export const DirectorTvOutputView: React.FC<DirectorTvOutputViewProps> = ({ onEx
           if (entry.pc.remoteDescription) {
             try { await entry.pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch {}
           } else {
-            pendingIce.push(candidate);
+            entry.pendingIce.push(candidate);
           }
         }
       });
       signalingRef.current[camId] = sig;
     });
+
+    const autoReconnectTimer = window.setInterval(() => {
+      const viewerId = viewerIdRef.current;
+      active.forEach(camId => {
+        const cur = peersRef.current[camId]?.pc;
+        if (!cur || cur.connectionState === 'failed' || cur.connectionState === 'closed' || cur.connectionState === 'disconnected') {
+          signalingRef.current[camId]?.requestOffer(viewerId);
+        }
+      });
+    }, 8000);
+
+    return () => {
+      window.clearInterval(autoReconnectTimer);
+    };
   }, [webrtcIds, currentClub.id]);
 
   const usbKey = directorState.cameras
@@ -624,6 +723,8 @@ export const DirectorTvOutputView: React.FC<DirectorTvOutputViewProps> = ({ onEx
     return () => {
       Object.values(signalingRef.current).forEach(s => s.destroy());
       Object.values(peersRef.current).forEach(p => {
+        if (p.graceTimer !== undefined) window.clearTimeout(p.graceTimer);
+        if (p.retryTimer !== undefined) window.clearTimeout(p.retryTimer);
         try { p.pc.close(); } catch {}
       });
       Object.values(usbRef.current).forEach(u => u.stream.getTracks().forEach(t => t.stop()));

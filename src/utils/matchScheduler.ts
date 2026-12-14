@@ -93,7 +93,8 @@ export function computeTournamentScheduleContext(
 
   const nbPoules = tournament.settings?.qualifNbPoules || 1;
   const isMultiPool = (tournament.format === 'cartesien' || tournament.format === 'robin') && nbPoules > 1;
-  const qualPerPool = isMultiPool ? Math.max(1, Math.round(numQualifiers / nbPoules)) : numQualifiers;
+  const qualPerPool = isMultiPool ? Math.floor(numQualifiers / nbPoules) : numQualifiers;
+  const hasWildcards = isMultiPool && (numQualifiers % nbPoules !== 0);
 
   // Repérage des indices originaux de match dans le tournoi
   const tournamentMatchIndices: Record<string, number> = {};
@@ -213,7 +214,9 @@ export function computeTournamentScheduleContext(
 
   // Calcul de isSure et isEliminated par poule
   Object.entries(playersByPool).forEach(([, poolPlayers]) => {
-    const poolQualTarget = qualPerPool;
+    const directQualTarget = qualPerPool;
+    // En multi-poules avec repêchage (meilleurs 2èmes/3èmes), un joueur au rang directQualTarget+1 reste en course !
+    const eliminationThreshold = hasWildcards ? directQualTarget + 1 : Math.max(1, directQualTarget);
 
     poolPlayers.forEach(p => {
       // 1. Mathématiquement éliminé :
@@ -239,18 +242,18 @@ export function computeTournamentScheduleContext(
         return false;
       }).length;
 
-      if ((competitorsStrictlyAhead + competitorsTiedAndBetter) >= poolQualTarget) {
+      if ((competitorsStrictlyAhead + competitorsTiedAndBetter) >= eliminationThreshold) {
         p.isEliminated = true;
       }
 
       // 2. Mathématiquement qualifié (isSure) :
       // Nombre de concurrents pouvant encore égaler ou battre ses points actuels
-      if (p.played > 0 && p.pts > 0) {
+      if (directQualTarget > 0 && p.played > 0 && p.pts > 0) {
         const competitorsWhoCanTieOrBeat = poolPlayers.filter(
           other => other.id !== p.id && other.maxPossiblePts >= p.pts
         ).length;
 
-        if (competitorsWhoCanTieOrBeat < poolQualTarget) {
+        if (competitorsWhoCanTieOrBeat < directQualTarget) {
           p.isSure = true;
         }
       }

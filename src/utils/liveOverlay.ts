@@ -253,27 +253,35 @@ try {
   }
 } catch {}
 
-let supabaseOverlayChannel: ReturnType<typeof supabase.channel> | null = null;
-let currentSubscribedKey = '';
+type OverlayConfigListener = (cfg: LiveOverlayConfig) => void;
+
+interface OverlayChannelEntry {
+  channel: ReturnType<typeof supabase.channel>;
+  listeners: Set<OverlayConfigListener>;
+  subscribed: boolean;
+}
+
+const overlayChannelRegistry = new Map<string, OverlayChannelEntry>();
+
+const normalizeLiveOverlayConfig = (parsed: any): LiveOverlayConfig => ({
+  ...DEFAULT_LIVE_OVERLAY_CONFIG,
+  ...(parsed || {}),
+  images: Array.isArray(parsed?.images) ? parsed.images : [],
+  texts: Array.isArray(parsed?.texts) ? parsed.texts : [],
+  ticker: { ...DEFAULT_TICKER_CONFIG, ...(parsed?.ticker || {}) },
+  sponsorCarousel: {
+    ...DEFAULT_SPONSOR_CAROUSEL_CONFIG,
+    ...(parsed?.sponsorCarousel || {}),
+    logos: Array.isArray(parsed?.sponsorCarousel?.logos) ? parsed.sponsorCarousel.logos : []
+  }
+});
 
 export const loadLiveOverlayConfig = (clubId: string, channelId: string = 'live'): LiveOverlayConfig => {
   if (typeof window === 'undefined') return DEFAULT_LIVE_OVERLAY_CONFIG;
   try {
     const raw = localStorage.getItem(getStorageKey(clubId, channelId));
     if (!raw) return DEFAULT_LIVE_OVERLAY_CONFIG;
-    const parsed = JSON.parse(raw);
-    return {
-      ...DEFAULT_LIVE_OVERLAY_CONFIG,
-      ...parsed,
-      images: Array.isArray(parsed.images) ? parsed.images : [],
-      texts: Array.isArray(parsed.texts) ? parsed.texts : [],
-      ticker: { ...DEFAULT_TICKER_CONFIG, ...(parsed.ticker || {}) },
-      sponsorCarousel: {
-        ...DEFAULT_SPONSOR_CAROUSEL_CONFIG,
-        ...(parsed.sponsorCarousel || {}),
-        logos: Array.isArray(parsed.sponsorCarousel?.logos) ? parsed.sponsorCarousel.logos : []
-      }
-    };
+    return normalizeLiveOverlayConfig(JSON.parse(raw));
   } catch {
     return DEFAULT_LIVE_OVERLAY_CONFIG;
   }
@@ -311,8 +319,10 @@ export const saveLiveOverlayConfig = (
       } catch {}
 
       try {
-        if (supabaseOverlayChannel) {
-          supabaseOverlayChannel.send({
+        const regKey = `${clubId || 'default'}:${channelId || 'live'}`;
+        const regEntry = overlayChannelRegistry.get(regKey);
+        if (regEntry) {
+          regEntry.channel.send({
             type: 'broadcast',
             event: 'overlay_config',
             payload: { clubId, channelId, config: stamped }
@@ -332,17 +342,12 @@ export const subscribeToLiveOverlayConfig = (
   if (typeof window === 'undefined') return () => {};
 
   const storageKey = getStorageKey(clubId, channelId);
+  const regKey = `${clubId || 'default'}:${channelId || 'live'}`;
 
   const handleStorage = (e: StorageEvent) => {
     if (e.key === storageKey && e.newValue) {
       try {
-        const parsed = JSON.parse(e.newValue);
-        onUpdate({
-          ...DEFAULT_LIVE_OVERLAY_CONFIG,
-          ...parsed,
-          images: Array.isArray(parsed.images) ? parsed.images : [],
-          texts: Array.isArray(parsed.texts) ? parsed.texts : []
-        });
+        onUpdate(normalizeLiveOverlayConfig(JSON.parse(e.newValue)));
       } catch {}
     }
   };
@@ -350,7 +355,7 @@ export const subscribeToLiveOverlayConfig = (
   const handleCustomEvent = (e: Event) => {
     const detail = (e as CustomEvent)?.detail;
     if (detail && detail.clubId === clubId && (detail.channelId || 'live') === channelId && detail.config) {
-      onUpdate(detail.config);
+      onUpdate(normalizeLiveOverlayConfig(detail.config));
     }
   };
 
@@ -360,7 +365,7 @@ export const subscribeToLiveOverlayConfig = (
       try {
         localStorage.setItem(storageKey, JSON.stringify(data.config));
       } catch {}
-      onUpdate(data.config);
+      onUpdate(normalizeLiveOverlayConfig(data.config));
     }
   };
 
@@ -368,43 +373,55 @@ export const subscribeToLiveOverlayConfig = (
   window.addEventListener('mb-live-overlay-updated', handleCustomEvent);
   broadcastChannel?.addEventListener('message', handleBroadcastMessage);
 
-  // Supabase Realtime Broadcast for cross-device sync (PC -> Smartphone / TV)
-  const subKey = `live_overlay_${clubId}_${channelId}`;
-  if (currentSubscribedKey !== subKey) {
-    if (supabaseOverlayChannel) {
-      try {
-        supabase.removeChannel(supabaseOverlayChannel);
-      } catch {}
-    }
-    currentSubscribedKey = subKey;
-    supabaseOverlayChannel = supabase
-      .channel(`public:${subKey}`)
+  // Supabase Realtime Broadcast for cross-device sync (PC -> Smartphone / TV) with multi-listener registry
+  let entry = overlayChannelRegistry.get(regKey);
+  if (!entry) {
+    const subKey = `live_overlay_${clubId || 'default'}_${channelId || 'live'}`;
+    const listeners = new Set<OverlayConfigListener>();
+    const channel = supabase.channel(`public:${subKey}`);
+    entry = { channel, listeners, subscribed: false };
+    overlayChannelRegistry.set(regKey, entry);
+
+    const activeEntry = entry;
+    channel
       .on('broadcast', { event: 'overlay_config' }, (payload) => {
         const data = payload?.payload;
         if (data && data.clubId === clubId && (data.channelId || 'live') === channelId && data.config) {
           try {
             localStorage.setItem(storageKey, JSON.stringify(data.config));
           } catch {}
-          onUpdate(data.config);
+          const normalized = normalizeLiveOverlayConfig(data.config);
+          activeEntry.listeners.forEach(cb => {
+            try { cb(normalized); } catch {}
+          });
         }
       })
       .on('broadcast', { event: 'request_overlay_config' }, (payload) => {
         const req = payload?.payload;
-        if (req && req.clubId === clubId) {
-          const current = loadLiveOverlayConfig(clubId, req.channelId || 'live');
-          if (current.images.length > 0 || current.texts.length > 0 || current.scoreboardCustomPos) {
-            supabaseOverlayChannel?.send({
-              type: 'broadcast',
-              event: 'overlay_config',
-              payload: { clubId, channelId: req.channelId || 'live', config: current }
-            });
+        if (req && req.clubId === clubId && (req.channelId || 'live') === channelId) {
+          const current = loadLiveOverlayConfig(clubId, channelId);
+          if (
+            current.images.length > 0 ||
+            current.texts.length > 0 ||
+            current.scoreboardCustomPos ||
+            current.ticker?.enabled ||
+            current.sponsorCarousel?.enabled
+          ) {
+            try {
+              activeEntry.channel.send({
+                type: 'broadcast',
+                event: 'overlay_config',
+                payload: { clubId, channelId, config: current }
+              });
+            } catch {}
           }
         }
       })
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
+          activeEntry.subscribed = true;
           try {
-            supabaseOverlayChannel?.send({
+            activeEntry.channel.send({
               type: 'broadcast',
               event: 'request_overlay_config',
               payload: { clubId, channelId }
@@ -412,9 +429,9 @@ export const subscribeToLiveOverlayConfig = (
           } catch {}
         }
       });
-  } else if (supabaseOverlayChannel) {
+  } else if (entry.subscribed) {
     try {
-      supabaseOverlayChannel.send({
+      entry.channel.send({
         type: 'broadcast',
         event: 'request_overlay_config',
         payload: { clubId, channelId }
@@ -422,10 +439,23 @@ export const subscribeToLiveOverlayConfig = (
     } catch {}
   }
 
+  entry.listeners.add(onUpdate);
+
   return () => {
     window.removeEventListener('storage', handleStorage);
     window.removeEventListener('mb-live-overlay-updated', handleCustomEvent);
     broadcastChannel?.removeEventListener('message', handleBroadcastMessage);
+
+    const reg = overlayChannelRegistry.get(regKey);
+    if (reg) {
+      reg.listeners.delete(onUpdate);
+      if (reg.listeners.size === 0) {
+        overlayChannelRegistry.delete(regKey);
+        try {
+          supabase.removeChannel(reg.channel);
+        } catch {}
+      }
+    }
   };
 };
 

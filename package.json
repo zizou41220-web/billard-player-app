@@ -1,10 +1,11 @@
 {
   "name": "billard-player-app",
   "private": true,
-  "version": "2.3.9",
+  "version": "2.4.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host",
+    "test": "node scripts/run-tests.mjs",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "relay": "node server/rtmp-relay.mjs"

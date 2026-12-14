@@ -5,6 +5,7 @@ export type HistoryEntry = {
   matchId: string;
   opponentId: string;
   won: boolean;
+  draw?: boolean;
   setsFor: number;
   setsAgainst: number;
   time: number;
@@ -17,6 +18,7 @@ export type H2HEntry = {
   played: number;
   wins: number;
   losses: number;
+  draws?: number;
 };
 
 export type Badge = {
@@ -46,11 +48,13 @@ export function getPlayerHistory(
     if (!opponentId || !players[opponentId]) return;
     const setsFor = isP1 ? m.score1 : m.score2;
     const setsAgainst = isP1 ? m.score2 : m.score1;
+    const draw = !m.winnerId && setsFor === setsAgainst;
     const won = m.winnerId ? m.winnerId === playerId : setsFor > setsAgainst;
     list.push({
       matchId: m.id,
       opponentId,
       won,
+      ...(draw ? { draw: true } : {}),
       setsFor,
       setsAgainst,
       time: m.endTime || m.startTime || 0,
@@ -75,9 +79,10 @@ export function getFormCurve(history: HistoryEntry[], last = 15): Array<{ index:
 export function getH2H(history: HistoryEntry[]): H2HEntry[] {
   const map: Record<string, H2HEntry> = {};
   history.forEach(h => {
-    if (!map[h.opponentId]) map[h.opponentId] = { opponentId: h.opponentId, played: 0, wins: 0, losses: 0 };
+    if (!map[h.opponentId]) map[h.opponentId] = { opponentId: h.opponentId, played: 0, wins: 0, losses: 0, draws: 0 };
     map[h.opponentId].played++;
     if (h.won) map[h.opponentId].wins++;
+    else if (h.draw) map[h.opponentId].draws = (map[h.opponentId].draws || 0) + 1;
     else map[h.opponentId].losses++;
   });
   return Object.values(map).sort((a, b) => b.played - a.played || b.wins - a.wins);
@@ -85,10 +90,12 @@ export function getH2H(history: HistoryEntry[]): H2HEntry[] {
 
 export function getCurrentStreak(history: HistoryEntry[]): { type: 'W' | 'L' | null; length: number } {
   if (history.length === 0) return { type: null, length: 0 };
-  const lastWon = history[history.length - 1].won;
+  const last = history[history.length - 1];
+  if (last.draw) return { type: null, length: 0 };
+  const lastWon = last.won;
   let len = 0;
   for (let i = history.length - 1; i >= 0; i--) {
-    if (history[i].won === lastWon) len++;
+    if (!history[i].draw && history[i].won === lastWon) len++;
     else break;
   }
   return { type: lastWon ? 'W' : 'L', length: len };

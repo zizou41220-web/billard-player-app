@@ -10,6 +10,7 @@ export type PlayerStats = {
   matchesPlayed: number;
   wins: number;
   losses?: number;
+  draws?: number;
   winRate: number;
   setsWon?: number;
   setsLost?: number;
@@ -25,7 +26,7 @@ export type PlayerStats = {
   nemesisLossRate?: number;
   bestFriendId?: string; // Player they play the most with
   bestFriendMatches?: number;
-  recentForm?: ('W' | 'L')[];
+  recentForm?: ('W' | 'L' | 'D')[];
   clubName?: string;
   clubLogoUrl?: string;
 };
@@ -90,6 +91,8 @@ export type Match = {
   poolName?: string; // Ex: 'Poule A', 'Poule B'
   poolIndex?: number; // Ex: 0, 1
   liveStreamUrl?: string;
+  isFriendly?: boolean; // Match libre / défi club hors tournoi
+  forfeitPlayerId?: string; // ID du joueur déclaré forfait (WO)
 };
 
 export type MatchMetadata = {
@@ -106,6 +109,8 @@ export type MatchMetadata = {
   poolName?: string;
   poolIndex?: number;
   liveStreamUrl?: string;
+  isFriendly?: boolean;
+  forfeitPlayerId?: string;
 };
 
 export type TournamentFormat = 'cartesien' | 'robin' | 'double_ko' | 'double_ko_bracket' | 'direct_ko';

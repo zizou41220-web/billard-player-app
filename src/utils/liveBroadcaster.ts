@@ -8,6 +8,7 @@ import {
   StreamDestinationsConfig,
   StreamQualityPreset,
   buildCameraVideoFilter,
+  getCustomRelayUrl,
   isVirtualScreenSource
 } from './multiCamDirector';
 import { getMatchScoringRules } from './rules';
@@ -562,6 +563,35 @@ function drawStandingsList(
   }
 }
 
+let cachedQualifSignature = '';
+let cachedQualifResult: ReturnType<typeof getTournamentQualificationStatus> | null = null;
+
+function getMemoizedTournamentQualificationStatus(
+  tour: Tournament,
+  matches: Record<string, Match>,
+  players: Record<string, Player>
+) {
+  let sig = `${tour.id}|${tour.status}|${tour.finalStageLaunched ? 1 : 0}|${tour.participants.length}|${tour.settings?.qualifNbQualifiers || 0}|${tour.settings?.qualifNbPoules || 1}|`;
+  for (let i = 0; i < tour.participants.length; i++) {
+    const pid = tour.participants[i];
+    sig += `${pid}:${players[pid]?.name || ''},`;
+  }
+  sig += '|';
+  for (let i = 0; i < tour.matches.length; i++) {
+    const mid = tour.matches[i];
+    const m = matches[mid];
+    if (m) {
+      sig += `${mid}:${m.status}:${m.score1}-${m.score2}:${m.winnerId || ''}:${m.player1Id}:${m.player2Id};`;
+    }
+  }
+  if (cachedQualifResult && cachedQualifSignature === sig) {
+    return cachedQualifResult;
+  }
+  cachedQualifSignature = sig;
+  cachedQualifResult = getTournamentQualificationStatus(tour, matches, players);
+  return cachedQualifResult;
+}
+
 /**
  * Dessine un écran graphique Live (Classement du Tournoi, Tableau Final, Scores en Direct ou Classement Club)
  * dans un rectangle arbitraire (plein écran 1280x720 ou tuile mosaïque).
@@ -685,7 +715,7 @@ export function drawVirtualScreenToCanvas(
       ctx.textAlign = 'center';
       ctx.fillText('Aucun tournoi actif pour le moment', 640, 360);
     } else {
-      const status = getTournamentQualificationStatus(targetTour, matches, players);
+      const status = getMemoizedTournamentQualificationStatus(targetTour, matches, players);
       // Progress pill
       ctx.fillStyle = 'rgba(0,255,170,0.85)';
       ctx.font = '800 17px Inter, system-ui, sans-serif';
@@ -922,6 +952,10 @@ export class LiveCompositeBroadcaster {
   private imageCache = new Map<string, HTMLImageElement>();
   private failedImageUrls = new Set<string>();
   private mipmapCache = new Map<string, HTMLCanvasElement>();
+  private cachedTickerKey = '';
+  private cachedTickerText = '';
+  private streamCaptureTracks: MediaStreamTrack[] = [];
+  private localCaptureTracks: MediaStreamTrack[] = [];
 
   // Web Audio Mixer
   private audioCtx: AudioContext | null = null;
@@ -2151,14 +2185,32 @@ export class LiveCompositeBroadcaster {
     const barH = 30;
     const barY = H - barH;
     const { matches, players, tables, tournaments, currentClub } = data;
-    const baseLine = buildLiveTickerText({
-      ticker,
-      matches,
-      players,
-      tables,
-      tournaments,
-      clubName: currentClub.name
-    });
+    const ongoingTour = Object.values(tournaments).slice().reverse().find(t => t.status === 'ongoing') || null;
+    let tickerSig = `${ticker.customMessage || ''}|${ticker.includeTournamentResults ? 1 : 0}|${currentClub.name}|${ongoingTour?.id || ''}`;
+    if (ticker.includeTournamentResults) {
+      const relevantMatches = ongoingTour
+        ? Object.values(matches).filter(m => m.tournamentId === ongoingTour.id)
+        : Object.values(matches);
+      for (let i = 0; i < relevantMatches.length; i++) {
+        const m = relevantMatches[i];
+        if (m.status === 'playing' || m.status === 'finished' || (m.status === 'pending' && !m.tableId)) {
+          tickerSig += `|${m.id}:${m.status}:${m.score1}-${m.score2}:${m.tableId || ''}:${m.endTime || 0}`;
+        }
+      }
+    }
+    let baseLine = this.cachedTickerText;
+    if (this.cachedTickerKey !== tickerSig || !baseLine) {
+      baseLine = buildLiveTickerText({
+        ticker,
+        matches,
+        players,
+        tables,
+        tournaments,
+        clubName: currentClub.name
+      });
+      this.cachedTickerKey = tickerSig;
+      this.cachedTickerText = baseLine;
+    }
     const fullLine = `${baseLine}    ◆    `;
     const speedPxPerSec = ticker.speed === 1 ? 58 : ticker.speed === 3 ? 132 : 90;
 
@@ -2809,41 +2861,108 @@ export class LiveCompositeBroadcaster {
       }
     }
 
-    // Telemetry sampling (FPS + VU-Meter Audio Level + Bitrate) ~5x/sec
-    this.frameTimestamps.push(nowPerf);
-    while (this.frameTimestamps.length > 0 && nowPerf - this.frameTimestamps[0] > 1000) {
-      this.frameTimestamps.shift();
-    }
-    if (nowPerf - this.lastTelemetryAt >= 200) {
-      this.lastTelemetryAt = nowPerf;
-      let audioLevel = 0;
-      if (this.analyser) {
-        const samples = new Uint8Array(this.analyser.frequencyBinCount);
-        this.analyser.getByteTimeDomainData(samples);
-        let peak = 0;
-        for (let i = 0; i < samples.length; i++) {
-          const v = Math.abs(samples[i] - 128) / 128;
-          if (v > peak) peak = v;
-        }
-        audioLevel = Math.min(100, Math.round(peak * 160));
+    // Telemetry sampling (FPS + VU-Meter Audio Level + Bitrate) ~5x/sec ONLY when streaming or recording
+    const isActiveProduction = Boolean(this.status.isStreaming || this.status.isRecordingLocal);
+    if (isActiveProduction) {
+      this.frameTimestamps.push(nowPerf);
+      while (this.frameTimestamps.length > 0 && nowPerf - this.frameTimestamps[0] > 1000) {
+        this.frameTimestamps.shift();
       }
-      const cutoff = Date.now() - 2000;
-      this.recentBytesWindow = this.recentBytesWindow.filter(e => e.at >= cutoff);
-      const windowBytes = this.recentBytesWindow.reduce((sum, e) => sum + e.bytes, 0);
-      const bitrateKbps = this.status.isStreaming ? Math.round((windowBytes * 8) / 2000) : 0;
+      if (nowPerf - this.lastTelemetryAt >= 200) {
+        this.lastTelemetryAt = nowPerf;
+        let audioLevel = 0;
+        if (this.analyser) {
+          const samples = new Uint8Array(this.analyser.frequencyBinCount);
+          this.analyser.getByteTimeDomainData(samples);
+          let peak = 0;
+          for (let i = 0; i < samples.length; i++) {
+            const v = Math.abs(samples[i] - 128) / 128;
+            if (v > peak) peak = v;
+          }
+          audioLevel = Math.min(100, Math.round(peak * 160));
+        }
+        const cutoff = Date.now() - 2000;
+        this.recentBytesWindow = this.recentBytesWindow.filter(e => e.at >= cutoff);
+        const windowBytes = this.recentBytesWindow.reduce((sum, e) => sum + e.bytes, 0);
+        const bitrateKbps = this.status.isStreaming ? Math.round((windowBytes * 8) / 2000) : 0;
 
-      this.emitStatus({
-        currentFps: this.frameTimestamps.length,
-        audioLevel,
-        bitrateKbps
-      });
+        this.emitStatus({
+          currentFps: this.frameTimestamps.length,
+          audioLevel,
+          bitrateKbps
+        });
+      }
+    } else if (this.status.commentatorMicActive) {
+      if (nowPerf - this.lastTelemetryAt >= 250) {
+        this.lastTelemetryAt = nowPerf;
+        let audioLevel = 0;
+        if (this.analyser) {
+          const samples = new Uint8Array(this.analyser.frequencyBinCount);
+          this.analyser.getByteTimeDomainData(samples);
+          let peak = 0;
+          for (let i = 0; i < samples.length; i++) {
+            const v = Math.abs(samples[i] - 128) / 128;
+            if (v > peak) peak = v;
+          }
+          audioLevel = Math.min(100, Math.round(peak * 160));
+        }
+        if (audioLevel !== (this.status.audioLevel || 0)) {
+          this.emitStatus({ audioLevel });
+        }
+      }
+    } else if ((this.status.bitrateKbps || 0) !== 0 || (this.status.audioLevel || 0) !== 0) {
+      this.frameTimestamps = [];
+      this.emitStatus({ bitrateKbps: 0, audioLevel: 0 });
     }
+  }
+
+  private normalizeRelayWsUrl(raw?: string): string {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return '';
+    let normalized = trimmed;
+    if (/^https:\/\//i.test(normalized)) {
+      normalized = normalized.replace(/^https:\/\//i, 'wss://');
+    } else if (/^http:\/\//i.test(normalized)) {
+      normalized = normalized.replace(/^http:\/\//i, 'ws://');
+    } else if (!/^wss?:\/\//i.test(normalized)) {
+      normalized = `wss://${normalized}`;
+    }
+    try {
+      const u = new URL(normalized);
+      if (!u.pathname || u.pathname === '/') {
+        u.pathname = '/api/rtmp-relay';
+      }
+      return u.toString();
+    } catch {
+      return normalized;
+    }
+  }
+
+  private pickMediaRecorderMimeType(): string {
+    if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+      return '';
+    }
+    const mimeCandidates = [
+      'video/webm;codecs=h264,opus',
+      'video/webm;codecs=vp8,opus',
+      'video/webm;codecs=vp9,opus',
+      'video/webm',
+      'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+      'video/mp4;codecs=avc1,mp4a.40.2',
+      'video/mp4'
+    ];
+    return mimeCandidates.find(m => MediaRecorder.isTypeSupported(m)) || '';
   }
 
   private getRelayEndpoints(customRelayUrl?: string): string[] {
     const urls: string[] = [];
-    if (customRelayUrl && customRelayUrl.trim()) {
-      urls.push(customRelayUrl.trim());
+    const directCustom = this.normalizeRelayWsUrl(customRelayUrl);
+    if (directCustom) {
+      urls.push(directCustom);
+    }
+    const storedCustom = this.normalizeRelayWsUrl(getCustomRelayUrl());
+    if (storedCustom) {
+      urls.push(storedCustom);
     }
     const localDefault = 'ws://127.0.0.1:8765/api/rtmp-relay';
     if (typeof window !== 'undefined') {
@@ -3034,12 +3153,37 @@ export class LiveCompositeBroadcaster {
     const ws = await this.openFirstWorkingRelaySocket(destinations.relayWsUrl);
     this.ws = ws;
 
+    const mimeType = this.pickMediaRecorderMimeType();
+
     let resolveRelayReady: (() => void) | null = null;
     let rejectRelayReady: ((err: Error) => void) | null = null;
+    let readyTimeoutId: number | null = null;
+
+    const clearReadyWait = () => {
+      if (readyTimeoutId !== null) {
+        window.clearTimeout(readyTimeoutId);
+        readyTimeoutId = null;
+      }
+      resolveRelayReady = null;
+      rejectRelayReady = null;
+    };
+
+    const scheduleReadyTimeout = (ms: number) => {
+      if (readyTimeoutId !== null) {
+        window.clearTimeout(readyTimeoutId);
+      }
+      readyTimeoutId = window.setTimeout(() => {
+        const rej = rejectRelayReady;
+        clearReadyWait();
+        rej?.(new Error('Délai dépassé en attendant le démarrage du relais FFmpeg. Vérifiez votre connexion ou réessayez.'));
+      }, ms);
+    };
+
     const relayReadyPromise = new Promise<void>((resolve, reject) => {
       resolveRelayReady = resolve;
       rejectRelayReady = reject;
     });
+    scheduleReadyTimeout(10_000);
 
     ws.onmessage = (ev) => {
       try {
@@ -3050,11 +3194,18 @@ export class LiveCompositeBroadcaster {
             ffmpegAvailable: Boolean(msg.ffmpegAvailable),
             ffmpegPath: msg.ffmpegPath || null
           });
+          if (!msg.ffmpegAvailable && resolveRelayReady) {
+            // Relay will download FFmpeg automatically on first run: extend startup timeout cleanly
+            scheduleReadyTimeout(120_000);
+          }
         } else if (msg.type === 'relay_started') {
-          resolveRelayReady?.();
-          resolveRelayReady = null;
-          rejectRelayReady = null;
+          const res = resolveRelayReady;
+          clearReadyWait();
+          res?.();
         } else if (msg.type === 'target_status' && msg.id) {
+          if (msg.id === 'ffmpeg' && msg.status === 'connecting' && resolveRelayReady) {
+            scheduleReadyTimeout(120_000);
+          }
           this.emitStatus({
             ...(msg.status === 'error' && msg.message ? { lastError: `${msg.label || msg.id} : ${msg.message}` } : {}),
             ...(msg.status === 'live' ? { lastError: null } : {}),
@@ -3073,9 +3224,9 @@ export class LiveCompositeBroadcaster {
             lastError: errMsg,
             isStreaming: false
           });
-          rejectRelayReady?.(new Error(errMsg));
-          resolveRelayReady = null;
-          rejectRelayReady = null;
+          const rej = rejectRelayReady;
+          clearReadyWait();
+          rej?.(new Error(errMsg));
         } else if (msg.type === 'relay_stopped') {
           this.emitStatus({ isStreaming: false });
         }
@@ -3083,9 +3234,9 @@ export class LiveCompositeBroadcaster {
     };
 
     ws.onclose = () => {
-      rejectRelayReady?.(new Error('Connexion au relais Live interrompue.'));
-      resolveRelayReady = null;
-      rejectRelayReady = null;
+      const rej = rejectRelayReady;
+      clearReadyWait();
+      rej?.(new Error('Connexion au relais Live interrompue.'));
       if (this.ws === ws) {
         this.ws = null;
         this.emitStatus({ connectedToRelay: false, isStreaming: false, bitrateKbps: 0 });
@@ -3095,6 +3246,7 @@ export class LiveCompositeBroadcaster {
     ws.send(JSON.stringify({
       type: 'start',
       targets,
+      mimeType,
       quality: {
         width: profile.width,
         height: profile.height,
@@ -3103,30 +3255,20 @@ export class LiveCompositeBroadcaster {
       }
     }));
 
-    // Wait for FFmpeg process to be spawned before starting MediaRecorder so the EBML WebM header is never dropped
-    await Promise.race([
-      relayReadyPromise,
-      new Promise<void>((resolve) => window.setTimeout(resolve, 4000))
-    ]);
+    // Wait cleanly for FFmpeg process to be spawned (including automatic FFmpeg download if needed)
+    await relayReadyPromise;
 
     if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
       throw new Error(this.status.lastError || 'Le relais Live s’est déconnecté avant le démarrage du flux.');
     }
 
     const canvasStream = this.canvas.captureStream(profile.fps);
-    const tracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
+    this.streamCaptureTracks = canvasStream.getTracks();
+    const tracks: MediaStreamTrack[] = [...this.streamCaptureTracks];
     if (this.audioDest) {
       tracks.push(...this.audioDest.stream.getAudioTracks());
     }
     const combinedStream = new MediaStream(tracks);
-
-    const mimeCandidates = [
-      'video/webm;codecs=vp8,opus',
-      'video/webm;codecs=vp9,opus',
-      'video/webm;codecs=h264,opus',
-      'video/webm'
-    ];
-    const mimeType = mimeCandidates.find(m => MediaRecorder.isTypeSupported(m)) || '';
 
     const recorder = new MediaRecorder(combinedStream, {
       ...(mimeType ? { mimeType } : {}),
@@ -3140,7 +3282,7 @@ export class LiveCompositeBroadcaster {
       this.emitStatus({ lastError: errMsg });
     };
 
-    // Send Blobs synchronously in strict FIFO order (avoids async arrayBuffer reordering that corrupts WebM!)
+    // Send Blobs synchronously in strict FIFO order (avoids async arrayBuffer reordering that corrupts WebM/MP4!)
     recorder.ondataavailable = (ev) => {
       if (ev.data && ev.data.size > 0 && this.ws && this.ws.readyState === WebSocket.OPEN) {
         if (this.ws.bufferedAmount < 4_000_000) {
@@ -3172,18 +3314,14 @@ export class LiveCompositeBroadcaster {
     this.drawFrame();
 
     const canvasStream = this.canvas.captureStream(profile.fps);
-    const tracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
+    this.localCaptureTracks = canvasStream.getTracks();
+    const tracks: MediaStreamTrack[] = [...this.localCaptureTracks];
     if (this.audioDest) {
       tracks.push(...this.audioDest.stream.getAudioTracks());
     }
     const combinedStream = new MediaStream(tracks);
-    const mimeCandidates = [
-      'video/webm;codecs=vp9,opus',
-      'video/webm;codecs=vp8,opus',
-      'video/webm;codecs=h264,opus',
-      'video/webm'
-    ];
-    const mimeType = mimeCandidates.find(m => MediaRecorder.isTypeSupported(m)) || '';
+    const mimeType = this.pickMediaRecorderMimeType();
+    const fileExt = mimeType.includes('mp4') ? 'mp4' : 'webm';
 
     this.localChunks = [];
     const rec = new MediaRecorder(combinedStream, {
@@ -3206,7 +3344,7 @@ export class LiveCompositeBroadcaster {
         const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}-${String(now.getMinutes()).padStart(2, '0')}`;
         const a = document.createElement('a');
         a.href = url;
-        a.download = `MonClubBillard_Live_${stamp}.webm`;
+        a.download = `MonClubBillard_Live_${stamp}.${fileExt}`;
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -3238,6 +3376,12 @@ export class LiveCompositeBroadcaster {
       } catch {}
       this.localRecorder = null;
     }
+    if (this.localCaptureTracks.length > 0) {
+      this.localCaptureTracks.forEach(t => {
+        try { t.stop(); } catch {}
+      });
+      this.localCaptureTracks = [];
+    }
     this.emitStatus({ isRecordingLocal: false, localRecordingSec: 0 });
   }
 
@@ -3250,6 +3394,12 @@ export class LiveCompositeBroadcaster {
       } catch {}
       this.recorder = null;
     }
+    if (this.streamCaptureTracks.length > 0) {
+      this.streamCaptureTracks.forEach(t => {
+        try { t.stop(); } catch {}
+      });
+      this.streamCaptureTracks = [];
+    }
 
     if (this.ws) {
       try {
@@ -3261,7 +3411,7 @@ export class LiveCompositeBroadcaster {
       this.ws = null;
     }
 
-    this.emitStatus({ isStreaming: false });
+    this.emitStatus({ isStreaming: false, bitrateKbps: 0 });
   }
 
   public destroy() {
@@ -3276,6 +3426,13 @@ export class LiveCompositeBroadcaster {
       } catch {}
     }
     this.audioSources.clear();
+    this.imageCache.clear();
+    this.failedImageUrls.clear();
+    this.mipmapCache.clear();
+    this.cachedTickerKey = '';
+    this.cachedTickerText = '';
+    this.frameTimestamps = [];
+    this.recentBytesWindow = [];
     try {
       this.silentOsc?.stop();
     } catch {}

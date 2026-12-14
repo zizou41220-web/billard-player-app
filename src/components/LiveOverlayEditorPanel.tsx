@@ -159,6 +159,10 @@ export const LiveOverlayEditorPanel: React.FC<LiveOverlayEditorPanelProps> = ({
   const previewRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const sponsorFileInputRef = useRef<HTMLInputElement | null>(null);
+  const configRef = useRef<LiveOverlayConfig>(config);
+  configRef.current = config;
+  const dragDirtyRef = useRef<boolean>(false);
+  const persistDebounceRef = useRef<number | null>(null);
 
   const tickerCfg: LiveTickerConfig = { ...DEFAULT_TICKER_CONFIG, ...(config.ticker || {}) };
   const sponsorCfg: SponsorCarouselConfig = {
@@ -168,11 +172,19 @@ export const LiveOverlayEditorPanel: React.FC<LiveOverlayEditorPanelProps> = ({
   };
 
   const updateTicker = (patch: Partial<LiveTickerConfig>) => {
-    updateConfig({ ...config, ticker: { ...tickerCfg, ...patch } });
+    const cur = configRef.current;
+    const curTicker: LiveTickerConfig = { ...DEFAULT_TICKER_CONFIG, ...(cur.ticker || {}) };
+    updateConfig({ ...cur, ticker: { ...curTicker, ...patch } });
   };
 
   const updateSponsorCarousel = (patch: Partial<SponsorCarouselConfig>) => {
-    updateConfig({ ...config, sponsorCarousel: { ...sponsorCfg, ...patch } });
+    const cur = configRef.current;
+    const curSponsor: SponsorCarouselConfig = {
+      ...DEFAULT_SPONSOR_CAROUSEL_CONFIG,
+      ...(cur.sponsorCarousel || {}),
+      logos: cur.sponsorCarousel?.logos || []
+    };
+    updateConfig({ ...cur, sponsorCarousel: { ...curSponsor, ...patch } });
   };
 
   const syncCloudPull = async () => {
@@ -225,9 +237,49 @@ export const LiveOverlayEditorPanel: React.FC<LiveOverlayEditorPanelProps> = ({
     };
   }, [clubId, channelId]);
 
+  const flushDeferredSave = () => {
+    if (persistDebounceRef.current !== null) {
+      window.clearTimeout(persistDebounceRef.current);
+      persistDebounceRef.current = null;
+    }
+    if (dragDirtyRef.current) {
+      dragDirtyRef.current = false;
+      saveLiveOverlayConfig(clubId, configRef.current, channelId, true);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      flushDeferredSave();
+    };
+  }, [clubId, channelId]);
+
   const updateConfig = (next: LiveOverlayConfig) => {
+    if (persistDebounceRef.current !== null) {
+      window.clearTimeout(persistDebounceRef.current);
+      persistDebounceRef.current = null;
+    }
+    dragDirtyRef.current = false;
+    configRef.current = next;
     setConfig(next);
     saveLiveOverlayConfig(clubId, next, channelId, true);
+  };
+
+  // Drag-and-drop updates local React state smoothly at 60 FPS and persists on pointerUp (or fallback debounce)
+  const updateConfigDeferred = (next: LiveOverlayConfig) => {
+    configRef.current = next;
+    setConfig(next);
+    dragDirtyRef.current = true;
+    if (persistDebounceRef.current !== null) {
+      window.clearTimeout(persistDebounceRef.current);
+    }
+    persistDebounceRef.current = window.setTimeout(() => {
+      persistDebounceRef.current = null;
+      if (dragDirtyRef.current) {
+        dragDirtyRef.current = false;
+        saveLiveOverlayConfig(clubId, configRef.current, channelId, true);
+      }
+    }, 350);
   };
 
   const triggerSaveFeedback = (msg: string) => {
@@ -290,8 +342,18 @@ export const LiveOverlayEditorPanel: React.FC<LiveOverlayEditorPanelProps> = ({
   };
 
   const handleLoadProject = (proj: LiveOverlayProject) => {
+    const cur = configRef.current;
     const loaded = cloneOverlayConfig(proj.config);
-    updateConfig(loaded);
+    const projHasTicker = Boolean(proj.config.ticker?.enabled || proj.config.ticker?.customMessage?.trim());
+    const projHasSponsors = Boolean(
+      proj.config.sponsorCarousel?.enabled || (proj.config.sponsorCarousel?.logos?.length || 0) > 0
+    );
+    const merged: LiveOverlayConfig = {
+      ...loaded,
+      ticker: projHasTicker ? loaded.ticker : (cur.ticker || loaded.ticker),
+      sponsorCarousel: projHasSponsors ? loaded.sponsorCarousel : (cur.sponsorCarousel || loaded.sponsorCarousel)
+    };
+    updateConfig(merged);
     setActiveProjectId(proj.id);
     saveActiveOverlayProjectId(clubId, proj.id);
     setProjectNameInput(proj.name);
@@ -300,6 +362,7 @@ export const LiveOverlayEditorPanel: React.FC<LiveOverlayEditorPanelProps> = ({
   };
 
   const handleNewBlankProject = () => {
+    const cur = configRef.current;
     updateConfig({
       scoreboardCustomPos: false,
       scoreboardX: 50,
@@ -307,6 +370,8 @@ export const LiveOverlayEditorPanel: React.FC<LiveOverlayEditorPanelProps> = ({
       scoreboardScale: 1,
       images: [],
       texts: [],
+      ticker: cur.ticker,
+      sponsorCarousel: cur.sponsorCarousel,
       updatedAt: Date.now()
     });
     setActiveProjectId(null);
@@ -391,37 +456,46 @@ export const LiveOverlayEditorPanel: React.FC<LiveOverlayEditorPanelProps> = ({
     if (!presetText) setNewTextValue('');
   };
 
-  // Add a new image item
-  const addImageFromUrl = (dataUrl: string, label: string = 'Image') => {
-    if (!dataUrl) return;
+  // Add one or multiple image items atomically without stale-state overwrite
+  const addImagesBatch = (items: { dataUrl: string; label: string }[]) => {
+    const valid = items.filter(it => Boolean(it.dataUrl));
+    if (valid.length === 0) return;
     const corners = [
       { x: 11, y: 15 },
       { x: 89, y: 15 },
       { x: 11, y: 84 },
       { x: 89, y: 84 }
     ];
-    const pos = corners[config.images.length % corners.length];
-    const newItem: LiveOverlayImageItem = {
-      id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      url: dataUrl,
-      label,
-      x: pos.x,
-      y: pos.y,
-      width: 14,
-      height: 18,
-      aspectRatio: 'free',
-      fitMode: 'contain',
-      bgStyle: 'transparent',
-      borderRadius: 10,
-      opacity: 1,
-      visible: true
-    };
+    const cur = configRef.current;
+    const baseLen = cur.images.length;
+    const created: LiveOverlayImageItem[] = valid.map((it, idx) => {
+      const pos = corners[(baseLen + idx) % corners.length];
+      return {
+        id: `img_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        url: it.dataUrl,
+        label: it.label || 'Image',
+        x: pos.x,
+        y: pos.y,
+        width: 14,
+        height: 18,
+        aspectRatio: 'free',
+        fitMode: 'contain',
+        bgStyle: 'transparent',
+        borderRadius: 10,
+        opacity: 1,
+        visible: true
+      };
+    });
     const next: LiveOverlayConfig = {
-      ...config,
-      images: [...config.images, newItem]
+      ...cur,
+      images: [...cur.images, ...created]
     };
     updateConfig(next);
-    setSelectedItemId(newItem.id);
+    setSelectedItemId(created[created.length - 1].id);
+  };
+
+  const addImageFromUrl = (dataUrl: string, label: string = 'Image') => {
+    addImagesBatch([{ dataUrl, label }]);
   };
 
   const selectedImage = config.images.find(i => i.id === selectedItemId) || null;
@@ -512,7 +586,8 @@ export const LiveOverlayEditorPanel: React.FC<LiveOverlayEditorPanelProps> = ({
             className="btn btn-outline"
             style={{ width: 'auto', fontSize: '0.72rem', padding: '4px 10px', color: '#F87171', borderColor: 'rgba(248, 113, 113, 0.35)' }}
             onClick={() => {
-              if (window.confirm("Vider tous les textes et images de l'écran actuel ? (Vos projets enregistrés restent intacts.)")) {
+              if (window.confirm("Vider tous les textes et images de l'écran actuel ? (Vos projets enregistrés, le ticker et le carrousel sponsors restent intacts.)")) {
+                const cur = configRef.current;
                 updateConfig({
                   scoreboardCustomPos: false,
                   scoreboardX: 50,
@@ -520,6 +595,8 @@ export const LiveOverlayEditorPanel: React.FC<LiveOverlayEditorPanelProps> = ({
                   scoreboardScale: 1,
                   images: [],
                   texts: [],
+                  ticker: cur.ticker,
+                  sponsorCarousel: cur.sponsorCarousel,
                   updatedAt: Date.now()
                 });
                 setSelectedItemId(null);
@@ -832,15 +909,27 @@ export const LiveOverlayEditorPanel: React.FC<LiveOverlayEditorPanelProps> = ({
             const dy = ((e.clientY - draggingScoreboard.startY) / rect.height) * 100;
             const nextX = Math.max(10, Math.min(90, Math.round((draggingScoreboard.initX + dx) * 10) / 10));
             const nextY = Math.max(8, Math.min(92, Math.round((draggingScoreboard.initY + dy) * 10) / 10));
-            updateConfig({
-              ...config,
+            updateConfigDeferred({
+              ...configRef.current,
               scoreboardCustomPos: true,
               scoreboardX: nextX,
               scoreboardY: nextY
             });
           }}
-          onPointerUp={() => setDraggingScoreboard(null)}
-          onPointerCancel={() => setDraggingScoreboard(null)}
+          onPointerUp={() => {
+            setDraggingScoreboard(null);
+            flushDeferredSave();
+          }}
+          onPointerCancel={() => {
+            setDraggingScoreboard(null);
+            flushDeferredSave();
+          }}
+          onPointerUpCapture={() => {
+            flushDeferredSave();
+          }}
+          onPointerCancelCapture={() => {
+            flushDeferredSave();
+          }}
           style={{
             position: 'relative',
             width: '100%',
@@ -919,7 +1008,7 @@ export const LiveOverlayEditorPanel: React.FC<LiveOverlayEditorPanelProps> = ({
             interactive={true}
             selectedItemId={selectedItemId}
             onSelectItem={setSelectedItemId}
-            onChangeConfig={updateConfig}
+            onChangeConfig={updateConfigDeferred}
             previewScale={0.52}
           />
         </div>
@@ -1454,9 +1543,19 @@ export const LiveOverlayEditorPanel: React.FC<LiveOverlayEditorPanelProps> = ({
             style={{ display: 'none' }}
             onChange={(e) => {
               const files = Array.from(e.target.files || []);
-              files.forEach((f) => {
+              if (files.length === 0) return;
+              const pending: { dataUrl: string; label: string }[] = new Array(files.length);
+              let remaining = files.length;
+              files.forEach((f, idx) => {
                 readOverlayImageFile(f, (dataUrl) => {
-                  addImageFromUrl(dataUrl, f.name.replace(/\.[^.]+$/, ''));
+                  pending[idx] = {
+                    dataUrl,
+                    label: f.name.replace(/\.[^.]+$/, '')
+                  };
+                  remaining -= 1;
+                  if (remaining === 0) {
+                    addImagesBatch(pending.filter(Boolean));
+                  }
                 });
               });
               e.target.value = '';
@@ -1888,9 +1987,10 @@ export const LiveOverlayEditorPanel: React.FC<LiveOverlayEditorPanelProps> = ({
                   });
                   remaining -= 1;
                   if (remaining === 0) {
+                    const latestLogos = configRef.current.sponsorCarousel?.logos || [];
                     updateSponsorCarousel({
                       enabled: true,
-                      logos: [...sponsorCfg.logos, ...pending]
+                      logos: [...latestLogos, ...pending]
                     });
                   }
                 });

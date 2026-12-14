@@ -178,19 +178,26 @@ function normalizeRtmpUrl(rtmpUrl, streamKey) {
   return `${base}/${key}`;
 }
 
+let activeRelayConnections = 0;
+let activeFfmpegProcesses = 0;
+
 function handleRelayWebSocketConnection(socket) {
   let recvBuffer = Buffer.alloc(0);
   let fragmentedChunks = [];
   let fragmentedOpcode = null;
+  let isAlive = true;
+  let cleanedUp = false;
+  activeRelayConnections += 1;
 
-  /** @type {Map<string, { proc: import('node:child_process').ChildProcess, label: string, id: string, targetIds: string[], bytesSent: number, announcedLive: boolean }>} */
+  /** @type {Map<string, { proc: import('node:child_process').ChildProcess, label: string, id: string, targetIds: string[], bytesSent: number, announcedLive: boolean, backpressured: boolean, droppedChunks: number }>} */
   const activeProcesses = new Map();
   let bytesReceived = 0;
 
   const stopAllTargets = (notify = true) => {
     for (const [, item] of activeProcesses.entries()) {
+      activeFfmpegProcesses = Math.max(0, activeFfmpegProcesses - 1);
       try {
-        if (item.proc.stdin && !item.proc.stdin.destroyed) {
+        if (item.proc.stdin && !item.proc.stdin.destroyed && !item.proc.stdin.writableEnded) {
           item.proc.stdin.end();
         }
       } catch {}
@@ -209,7 +216,35 @@ function handleRelayWebSocketConnection(socket) {
     }
   };
 
-  const startTargets = async (targets, quality = {}) => {
+  // WebSocket ping/pong heartbeat to detect and clean up zombie connections
+  const heartbeatInterval = setInterval(() => {
+    if (socket.destroyed || !socket.writable) {
+      cleanupConnection();
+      return;
+    }
+    if (!isAlive) {
+      console.log('[Relais Live] Connexion inactive (timeout ping/pong), nettoyage du flux.');
+      cleanupConnection();
+      try { socket.destroy(); } catch {}
+      return;
+    }
+    isAlive = false;
+    try {
+      socket.write(encodeWsFrame(0x9, Buffer.from('hb')));
+    } catch {
+      cleanupConnection();
+    }
+  }, 25_000);
+
+  const cleanupConnection = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    clearInterval(heartbeatInterval);
+    stopAllTargets(false);
+    activeRelayConnections = Math.max(0, activeRelayConnections - 1);
+  };
+
+  const startTargets = async (targets, quality = {}, mimeType = '') => {
     stopAllTargets(false);
     bytesReceived = 0;
 
@@ -217,6 +252,15 @@ function handleRelayWebSocketConnection(socket) {
     const fps = Math.max(15, Math.min(60, Number(quality?.fps) || 30));
     const bufsizeKbps = bitrateKbps * 2;
     const gopSize = fps * 2;
+
+    const normalizedMime = String(mimeType || '').toLowerCase();
+    const isMp4Input = normalizedMime.includes('mp4');
+    const isWebmInput = !normalizedMime || normalizedMime.includes('webm');
+    const inputFormatArgs = isMp4Input
+      ? ['-probesize', '131072', '-analyzeduration', '1500000', '-f', 'mp4']
+      : isWebmInput
+        ? ['-probesize', '65536', '-analyzeduration', '1000000', '-f', 'webm']
+        : ['-probesize', '131072', '-analyzeduration', '1500000'];
 
     let ffmpegBin = findFfmpegBinary();
     if (!ffmpegBin) {
@@ -227,7 +271,7 @@ function handleRelayWebSocketConnection(socket) {
       sendWsJson(socket, {
         type: 'error',
         code: 'FFMPEG_NOT_FOUND',
-        message: 'FFmpeg est introuvable sur ce PC. Installez FFmpeg (winget install Gyan.FFmpeg) pour diffuser directement vers Facebook et YouTube.'
+        message: 'FFmpeg est introuvable sur ce serveur/PC. Installez FFmpeg (winget install Gyan.FFmpeg ou apt install ffmpeg) pour diffuser directement vers Facebook et YouTube.'
       });
       return;
     }
@@ -255,9 +299,7 @@ function handleRelayWebSocketConnection(socket) {
       '-loglevel', 'warning',
       '-stats',
       '-fflags', '+genpts+nobuffer',
-      '-probesize', '65536',
-      '-analyzeduration', '1000000',
-      '-f', 'webm',
+      ...inputFormatArgs,
       '-i', 'pipe:0',
       '-map', '0:v:0',
       '-map', '0:a:0?',
@@ -293,7 +335,8 @@ function handleRelayWebSocketConnection(socket) {
       const tail = k.length > 4 ? `****${k.slice(-4)}` : '****';
       return `${t.label || t.id} -> ${t.rtmpUrl} (${tail})`;
     }).join(' | ');
-    console.log(`[Relais Live] Démarrage diffusion @ ${bitrateKbps}k ${fps}fps ${useTee ? '[TEE mono-encodage] ' : ''}: ${maskedTargets}`);
+    const inputLabel = isMp4Input ? 'MP4' : isWebmInput ? 'WebM' : 'Auto';
+    console.log(`[Relais Live] Démarrage diffusion [${inputLabel}] @ ${bitrateKbps}k ${fps}fps ${useTee ? '[TEE mono-encodage] ' : ''}: ${maskedTargets}`);
     const proc = spawn(ffmpegBin, [...baseArgs, ...outputArgs], { stdio: ['pipe', 'ignore', 'pipe'] });
     const entry = {
       proc,
@@ -301,11 +344,16 @@ function handleRelayWebSocketConnection(socket) {
       id: procKey,
       targetIds,
       bytesSent: 0,
-      announcedLive: false
+      announcedLive: false,
+      backpressured: false,
+      droppedChunks: 0
     };
     activeProcesses.set(procKey, entry);
+    activeFfmpegProcesses += 1;
 
-    proc.stdin.on('error', () => {});
+    proc.stdin.on('error', () => {
+      // Safely ignore EPIPE / ERR_STREAM_DESTROYED when FFmpeg exits mid-write
+    });
 
     let stderrTail = '';
     proc.stderr.on('data', (chunk) => {
@@ -329,6 +377,7 @@ function handleRelayWebSocketConnection(socket) {
     proc.on('close', (code) => {
       if (activeProcesses.get(procKey)?.proc === proc) {
         activeProcesses.delete(procKey);
+        activeFfmpegProcesses = Math.max(0, activeFfmpegProcesses - 1);
         console.log(`[Relais Live] FFmpeg arrêté (code ${code})`);
         if (code !== 0 && code !== null) {
           const msg = stderrTail.trim() || `FFmpeg arrêté (code ${code}). Vérifiez votre clé de stream.`;
@@ -343,10 +392,11 @@ function handleRelayWebSocketConnection(socket) {
       }
     });
 
-    sendWsJson(socket, { type: 'relay_started', targetCount: validTargets.length, teeMode: useTee, bitrateKbps, fps });
+    sendWsJson(socket, { type: 'relay_started', targetCount: validTargets.length, teeMode: useTee, bitrateKbps, fps, inputFormat: inputLabel });
   };
 
   const handleMessage = (opcode, payload) => {
+    isAlive = true;
     if (opcode === 0x1) {
       // Text JSON control message
       try {
@@ -355,31 +405,44 @@ function handleRelayWebSocketConnection(socket) {
           const ffmpegPath = findFfmpegBinary();
           sendWsJson(socket, { type: 'pong', ffmpegAvailable: Boolean(ffmpegPath), ffmpegPath });
         } else if (msg.type === 'start') {
-          startTargets(msg.targets, msg.quality);
+          startTargets(msg.targets, msg.quality, msg.mimeType);
         } else if (msg.type === 'stop') {
           stopAllTargets(true);
         }
       } catch {}
     } else if (opcode === 0x2) {
-      // Binary WebM chunk -> fan out to every active FFmpeg target
+      // Binary WebM/MP4 chunk -> fan out to every active FFmpeg target with safe backpressure handling
       const isFirstChunk = bytesReceived === 0 && payload.length > 0;
       bytesReceived += payload.length;
       if (isFirstChunk) {
         console.log(`[Relais Live] Flux vidéo reçu du navigateur (${Math.max(1, Math.round(payload.length / 1024))} Ko), envoi vers FFmpeg/RTMP...`);
       }
       for (const [id, entry] of activeProcesses.entries()) {
-        if (entry.proc.stdin && entry.proc.stdin.writable && !entry.proc.killed) {
-          try {
-            entry.proc.stdin.write(payload);
-            entry.bytesSent += payload.length;
-          } catch (err) {
-            sendWsJson(socket, {
-              type: 'target_status',
-              id,
-              status: 'error',
-              message: String(err?.message || 'Erreur écriture flux')
+        const stdin = entry.proc.stdin;
+        if (!stdin || !stdin.writable || stdin.destroyed || stdin.writableEnded || entry.proc.killed) {
+          continue;
+        }
+        // Protect server memory under severe upstream congestion while preserving initial container headers
+        if (!isFirstChunk && entry.backpressured && stdin.writableLength > 2 * 1024 * 1024) {
+          entry.droppedChunks += 1;
+          continue;
+        }
+        try {
+          const ok = stdin.write(payload);
+          entry.bytesSent += payload.length;
+          if (!ok && !entry.backpressured) {
+            entry.backpressured = true;
+            stdin.once('drain', () => {
+              entry.backpressured = false;
             });
           }
+        } catch (err) {
+          sendWsJson(socket, {
+            type: 'target_status',
+            id,
+            status: 'error',
+            message: String(err?.message || 'Erreur écriture flux')
+          });
         }
       }
     }
@@ -429,7 +492,7 @@ function handleRelayWebSocketConnection(socket) {
 
       if (opcode === 0x8) {
         // Close frame
-        stopAllTargets(false);
+        cleanupConnection();
         try {
           socket.end(encodeWsFrame(0x8, Buffer.alloc(0)));
         } catch {}
@@ -437,12 +500,14 @@ function handleRelayWebSocketConnection(socket) {
       }
       if (opcode === 0x9) {
         // Ping -> Pong
+        isAlive = true;
         try {
           socket.write(encodeWsFrame(0xA, payload));
         } catch {}
         continue;
       }
       if (opcode === 0xA) {
+        isAlive = true;
         continue;
       }
 
@@ -466,10 +531,10 @@ function handleRelayWebSocketConnection(socket) {
   });
 
   socket.on('close', () => {
-    stopAllTargets(false);
+    cleanupConnection();
   });
   socket.on('error', () => {
-    stopAllTargets(false);
+    cleanupConnection();
   });
 
   // Send immediate hello with ffmpeg status
@@ -599,9 +664,12 @@ export async function handleCueScoreProxyRequest(req, res) {
 }
 
 /**
- * Lance un serveur relais autonome (utile quand l'application est ouverte depuis Vercel).
+ * Lance un serveur relais autonome (PC local ou conteneur Cloud Fly.io / Railway / Render).
  */
-export function startStandaloneRelayServer(port = 8765) {
+export function startStandaloneRelayServer(
+  port = Number(process.env.PORT || process.env.RELAY_PORT || 8765),
+  host = process.env.RELAY_HOST || '127.0.0.1'
+) {
   const server = http.createServer((req, res) => {
     const reqPath = (req.url || '/').split('?')[0];
     if (reqPath === '/api/cuescore') {
@@ -609,25 +677,48 @@ export function startStandaloneRelayServer(port = 8765) {
       return;
     }
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
     const ffmpegPath = findFfmpegBinary();
-    res.end(JSON.stringify({ ok: true, ffmpegAvailable: Boolean(ffmpegPath), ffmpegPath }));
+    if (reqPath === '/health') {
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          ok: true,
+          status: 'healthy',
+          uptimeSec: Math.round(process.uptime()),
+          activeConnections: activeRelayConnections,
+          activeStreams: activeFfmpegProcesses,
+          ffmpegAvailable: Boolean(ffmpegPath),
+          ffmpegPath
+        })
+      );
+      return;
+    }
+    res.end(
+      JSON.stringify({
+        ok: true,
+        ffmpegAvailable: Boolean(ffmpegPath),
+        ffmpegPath,
+        activeStreams: activeFfmpegProcesses
+      })
+    );
   });
 
   attachRtmpRelayToHttpServer(server, '/api/rtmp-relay');
 
   server.on('error', (err) => {
     if (err && err.code === 'EADDRINUSE') {
-      console.log(`  📡 Relais Live (port ${port}) déjà actif sur ws://127.0.0.1:${port}/api/rtmp-relay\n`);
+      console.log(`  📡 Relais Live (port ${port}) déjà actif sur ws://${host}:${port}/api/rtmp-relay\n`);
     } else {
       console.error('Relay server error:', err);
     }
   });
 
-  server.listen(port, '127.0.0.1', () => {
+  server.listen(port, host, () => {
     const ffmpegPath = findFfmpegBinary();
-    console.log(`\n  📡 Relais Live Facebook/YouTube actif sur ws://127.0.0.1:${port}/api/rtmp-relay`);
-    console.log(`  🎱 Proxy CueScore actif sur http://127.0.0.1:${port}/api/cuescore`);
+    console.log(`\n  📡 Relais Live Facebook/YouTube actif sur ws://${host}:${port}/api/rtmp-relay`);
+    console.log(`  💚 Healthcheck : http://${host}:${port}/health`);
+    console.log(`  🎱 Proxy CueScore actif sur http://${host}:${port}/api/cuescore`);
     if (ffmpegPath) {
       console.log(`  🎬 FFmpeg : Détecté (${ffmpegPath})\n`);
     } else {
@@ -641,5 +732,8 @@ export function startStandaloneRelayServer(port = 8765) {
 
 const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isDirectRun) {
-  startStandaloneRelayServer(Number(process.env.RELAY_PORT || 8765));
+  startStandaloneRelayServer(
+    Number(process.env.PORT || process.env.RELAY_PORT || 8765),
+    process.env.RELAY_HOST || '127.0.0.1'
+  );
 }

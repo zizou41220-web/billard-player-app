@@ -56,6 +56,8 @@ export const extractMatchMeta = (m?: Match): MatchMetadata | undefined => {
   if (m.poolName !== undefined) meta.poolName = m.poolName;
   if (m.poolIndex !== undefined) meta.poolIndex = m.poolIndex;
   if (m.liveStreamUrl !== undefined) meta.liveStreamUrl = m.liveStreamUrl;
+  if (m.isFriendly !== undefined) meta.isFriendly = m.isFriendly;
+  if (m.forfeitPlayerId !== undefined) meta.forfeitPlayerId = m.forfeitPlayerId;
   return Object.keys(meta).length > 0 ? meta : undefined;
 };
 
@@ -75,7 +77,9 @@ const isMatchMetaEqual = (a?: MatchMetadata, b?: MatchMetadata): boolean => {
     a.handicapP2 === b.handicapP2 &&
     a.poolName === b.poolName &&
     a.poolIndex === b.poolIndex &&
-    a.liveStreamUrl === b.liveStreamUrl
+    a.liveStreamUrl === b.liveStreamUrl &&
+    a.isFriendly === b.isFriendly &&
+    a.forfeitPlayerId === b.forfeitPlayerId
   );
 };
 
@@ -128,6 +132,8 @@ const applyMatchMeta = (match: Match, meta?: MatchMetadata, rawRow?: any): Match
   const hasRawPoolName = Boolean(rawRow?.pool_name);
   const hasRawPoolIndex = rawRow?.pool_index !== undefined && rawRow?.pool_index !== null;
   const hasRawStream = Boolean(rawRow?.live_stream_url);
+  const hasRawFriendly = rawRow?.is_friendly !== undefined && rawRow?.is_friendly !== null;
+  const hasRawForfeit = Boolean(rawRow?.forfeit_player_id);
 
   return {
     ...match,
@@ -145,7 +151,9 @@ const applyMatchMeta = (match: Match, meta?: MatchMetadata, rawRow?: any): Match
     poolIndex: hasRawPoolIndex ? rawRow.pool_index : (meta.poolIndex ?? match.poolIndex),
     liveStreamUrl: hasRawStream
       ? rawRow.live_stream_url
-      : (normalizeStreamUrl(meta.liveStreamUrl) ?? match.liveStreamUrl)
+      : (normalizeStreamUrl(meta.liveStreamUrl) ?? match.liveStreamUrl),
+    isFriendly: hasRawFriendly ? Boolean(rawRow.is_friendly) : (meta.isFriendly ?? match.isFriendly),
+    forfeitPlayerId: hasRawForfeit ? rawRow.forfeit_player_id : (meta.forfeitPlayerId ?? match.forfeitPlayerId)
   };
 };
 
@@ -333,6 +341,7 @@ export const mapDBToMatch = (d: any, meta?: MatchMetadata): Match => {
 
   let parsedTargetSets = d.target_sets || undefined;
   let parsedDurationMinutes = d.duration_minutes !== undefined && d.duration_minutes !== null ? d.duration_minutes : undefined;
+  let parsedIsFriendly: boolean | undefined = d.is_friendly !== undefined && d.is_friendly !== null ? Boolean(d.is_friendly) : undefined;
   if (typeof d.id === 'string' && d.id.startsWith('m_live_')) {
     const parts = d.id.split('_');
     if (!parsedTargetSets) {
@@ -345,6 +354,15 @@ export const mapDBToMatch = (d: any, meta?: MatchMetadata): Match => {
       const maybeDur = parseInt(parts[3], 10);
       if (!isNaN(maybeDur) && maybeDur >= 0 && maybeDur <= 600) {
         parsedDurationMinutes = maybeDur > 0 ? maybeDur : undefined;
+      }
+    }
+  } else if (typeof d.id === 'string' && d.id.startsWith('m_friendly_')) {
+    parsedIsFriendly = true;
+    const parts = d.id.split('_');
+    if (!parsedTargetSets) {
+      const maybeSets = parseInt(parts[2], 10);
+      if (!isNaN(maybeSets) && maybeSets > 0 && maybeSets < 100) {
+        parsedTargetSets = maybeSets;
       }
     }
   }
@@ -374,7 +392,9 @@ export const mapDBToMatch = (d: any, meta?: MatchMetadata): Match => {
     bracketType: d.bracket_type || undefined,
     poolName: d.pool_name || undefined,
     poolIndex: (d.pool_index !== undefined && d.pool_index !== null) ? d.pool_index : undefined,
-    liveStreamUrl: d.live_stream_url || (d.table_id ? getSavedTableStream(d.club_id, d.table_id) : undefined) || undefined
+    liveStreamUrl: d.live_stream_url || (d.table_id ? getSavedTableStream(d.club_id, d.table_id) : undefined) || undefined,
+    isFriendly: parsedIsFriendly,
+    forfeitPlayerId: d.forfeit_player_id || undefined
   };
 
   return applyMatchMeta(baseMatch, meta, d);
@@ -525,7 +545,9 @@ const setupRealtimeChannels = (clubId: string) => {
               bracketType: parsedM.bracketType || existingM?.bracketType,
               poolName: parsedM.poolName || existingM?.poolName,
               poolIndex: parsedM.poolIndex ?? existingM?.poolIndex,
-              liveStreamUrl: parsedM.liveStreamUrl ?? existingM?.liveStreamUrl
+              liveStreamUrl: parsedM.liveStreamUrl ?? existingM?.liveStreamUrl,
+              isFriendly: parsedM.isFriendly ?? existingM?.isFriendly,
+              forfeitPlayerId: parsedM.forfeitPlayerId ?? existingM?.forfeitPlayerId
             };
 
             // If match is finished, immediately clear tableId, free table, and recompute player stats!

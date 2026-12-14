@@ -3,10 +3,10 @@ import { Camera, Mic, MicOff, RefreshCw, BatteryCharging, Radio, Wifi, WifiOff, 
 import {
   createCameraSignalingChannel,
   CameraSignalingHandle,
+  getRtcIceConfig,
   loadDirectorState,
   subscribeToDirectorState,
-  MultiCamDirectorState,
-  RTC_ICE_CONFIG
+  MultiCamDirectorState
 } from '../utils/multiCamDirector';
 import { useStore } from '../store';
 
@@ -22,6 +22,8 @@ const SmartphoneCameraSenderView: React.FC<SmartphoneCameraSenderViewProps> = ({
   const [micEnabled, setMicEnabled] = useState<boolean>(true);
   const [batterySaver, setBatterySaver] = useState<boolean>(false);
   const [zoom, setZoom] = useState<number>(1);
+  const [hardwareZoomSupported, setHardwareZoomSupported] = useState<boolean>(false);
+  const [switchingCamera, setSwitchingCamera] = useState<boolean>(false);
   const [status, setStatus] = useState<'starting' | 'waiting_pc' | 'connecting' | 'connected' | 'error'>('starting');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [hasAudioTrack, setHasAudioTrack] = useState<boolean>(false);
@@ -36,6 +38,45 @@ const SmartphoneCameraSenderView: React.FC<SmartphoneCameraSenderViewProps> = ({
   const localStreamRef = useRef<MediaStream | null>(null);
   const peersRef = useRef<Map<string, { pc: RTCPeerConnection; sessionId: string; pendingIce: RTCIceCandidateInit[] }>>(new Map());
   const signalingRef = useRef<CameraSignalingHandle | null>(null);
+  const facingModeRef = useRef<'environment' | 'user'>(facingMode);
+  facingModeRef.current = facingMode;
+  const micEnabledRef = useRef<boolean>(micEnabled);
+  micEnabledRef.current = micEnabled;
+  const zoomRef = useRef<number>(zoom);
+  zoomRef.current = zoom;
+
+  const applyVideoBitrateCap = async (pc: RTCPeerConnection) => {
+    try {
+      const videoSender = pc.getSenders().find(s => s.track?.kind === 'video');
+      if (!videoSender || typeof videoSender.getParameters !== 'function') return;
+      const params = videoSender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      params.encodings[0].maxBitrate = 1_800_000;
+      (params as RTCRtpSendParameters & { degradationPreference?: string }).degradationPreference = 'maintain-framerate';
+      await videoSender.setParameters(params);
+    } catch {}
+  };
+
+  const applyZoomToTrack = (track: MediaStreamTrack | undefined, targetZoom: number) => {
+    if (!track) {
+      setHardwareZoomSupported(false);
+      return;
+    }
+    try {
+      const caps: any = track.getCapabilities?.();
+      if (caps?.zoom) {
+        const clamped = Math.max(caps.zoom.min || 1, Math.min(caps.zoom.max || 4, targetZoom));
+        track
+          .applyConstraints({ advanced: [{ zoom: clamped } as any] })
+          .then(() => setHardwareZoomSupported(true))
+          .catch(() => setHardwareZoomSupported(false));
+        return;
+      }
+    } catch {}
+    setHardwareZoomSupported(false);
+  };
 
   // Keep smartphone screen awake while streaming on a tripod (Screen Wake Lock API)
   useEffect(() => {
@@ -59,6 +100,7 @@ const SmartphoneCameraSenderView: React.FC<SmartphoneCameraSenderViewProps> = ({
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
         requestLock();
+        videoRef.current?.play().catch(() => {});
       }
     };
 
@@ -171,13 +213,14 @@ const SmartphoneCameraSenderView: React.FC<SmartphoneCameraSenderViewProps> = ({
       const sessionId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       setStatus('connecting');
 
-      const pc = new RTCPeerConnection(RTC_ICE_CONFIG);
+      const pc = new RTCPeerConnection(getRtcIceConfig());
       const peerEntry = { pc, sessionId, pendingIce: [] as RTCIceCandidateInit[] };
       peersRef.current.set(viewerId, peerEntry);
 
       stream.getTracks().forEach(track => {
         pc.addTrack(track, stream);
       });
+      applyVideoBitrateCap(pc);
 
       pc.onicecandidate = (ev) => {
         if (ev.candidate && signalingRef.current) {
@@ -185,11 +228,21 @@ const SmartphoneCameraSenderView: React.FC<SmartphoneCameraSenderViewProps> = ({
         }
       };
 
-      pc.onconnectionstatechange = refreshAggregateConnectionState;
+      pc.onconnectionstatechange = () => {
+        const st = pc.connectionState;
+        if (st === 'failed' || st === 'closed') {
+          const currentEntry = peersRef.current.get(viewerId);
+          if (currentEntry && currentEntry.pc === pc) {
+            cleanupPeer(viewerId);
+          }
+        }
+        refreshAggregateConnectionState();
+      };
 
       try {
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
+        applyVideoBitrateCap(pc);
         if (pc.localDescription) {
           sig.sendOffer(pc.localDescription, sessionId, viewerId);
         }
@@ -203,7 +256,6 @@ const SmartphoneCameraSenderView: React.FC<SmartphoneCameraSenderViewProps> = ({
       setStatus('starting');
       setErrorMsg(null);
 
-      // Stop previous tracks if switching camera
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach(t => t.stop());
         localStreamRef.current = null;
@@ -219,7 +271,7 @@ const SmartphoneCameraSenderView: React.FC<SmartphoneCameraSenderViewProps> = ({
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           video: {
-            facingMode: { ideal: facingMode },
+            facingMode: { ideal: facingModeRef.current },
             width: { ideal: 1280 },
             height: { ideal: 720 },
             frameRate: { ideal: 30, max: 30 }
@@ -235,7 +287,7 @@ const SmartphoneCameraSenderView: React.FC<SmartphoneCameraSenderViewProps> = ({
         try {
           // Fallback without audio if microphone permission denied
           stream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: { ideal: facingMode }, width: { ideal: 1280 }, height: { ideal: 720 } },
+            video: { facingMode: { ideal: facingModeRef.current }, width: { ideal: 1280 }, height: { ideal: 720 } },
             audio: false
           });
           setHasAudioTrack(false);
@@ -253,11 +305,13 @@ const SmartphoneCameraSenderView: React.FC<SmartphoneCameraSenderViewProps> = ({
 
       localStreamRef.current = stream;
       stream.getAudioTracks().forEach(t => {
-        t.enabled = micEnabled;
+        t.enabled = micEnabledRef.current;
       });
+      applyZoomToTrack(stream.getVideoTracks()[0], zoomRef.current);
 
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
+        videoRef.current.play().catch(() => {});
       }
 
       // Setup Supabase Realtime WebRTC Signaling
@@ -278,6 +332,7 @@ const SmartphoneCameraSenderView: React.FC<SmartphoneCameraSenderViewProps> = ({
           if (!entry || sessId !== entry.sessionId) return;
           try {
             await entry.pc.setRemoteDescription(new RTCSessionDescription(sdp));
+            applyVideoBitrateCap(entry.pc);
             for (const cand of entry.pendingIce) {
               try {
                 await entry.pc.addIceCandidate(new RTCIceCandidate(cand));
@@ -306,14 +361,23 @@ const SmartphoneCameraSenderView: React.FC<SmartphoneCameraSenderViewProps> = ({
 
     start();
 
+    let lastOnlineSentAt = Date.now();
     const onlineHeartbeat = window.setInterval(() => {
-      if (signalingRef.current) {
-        const hasConnected = Array.from(peersRef.current.values()).some(p => p.pc.connectionState === 'connected');
-        if (!hasConnected) {
-          signalingRef.current.sendSenderOnline();
+      if (!signalingRef.current) return;
+      // Purge any dead peers silently
+      for (const [vid, entry] of Array.from(peersRef.current.entries())) {
+        if (entry.pc.connectionState === 'failed' || entry.pc.connectionState === 'closed') {
+          cleanupPeer(vid);
         }
       }
-    }, 4000);
+      const hasConnected = Array.from(peersRef.current.values()).some(p => p.pc.connectionState === 'connected');
+      const elapsed = Date.now() - lastOnlineSentAt;
+      // 4s when waiting for first viewer; 10s slow heartbeat when connected so a 2nd screen (TV/OBS) can reconnect
+      if ((!hasConnected && elapsed >= 4000) || (hasConnected && elapsed >= 10000)) {
+        lastOnlineSentAt = Date.now();
+        signalingRef.current.sendSenderOnline();
+      }
+    }, 2000);
 
     return () => {
       cancelled = true;
@@ -328,7 +392,87 @@ const SmartphoneCameraSenderView: React.FC<SmartphoneCameraSenderViewProps> = ({
         localStreamRef.current = null;
       }
     };
-  }, [clubId, cameraId, facingMode]);
+  }, [clubId, cameraId]);
+
+  // Seamless front/back camera switching using RTCRtpSender.replaceTrack() without tearing down peers or signaling
+  const handleSwitchCamera = async () => {
+    if (switchingCamera) return;
+    const nextFacing: 'environment' | 'user' = facingMode === 'environment' ? 'user' : 'environment';
+    const currentStream = localStreamRef.current;
+    if (!currentStream || !navigator.mediaDevices?.getUserMedia) {
+      setFacingMode(nextFacing);
+      return;
+    }
+
+    setSwitchingCamera(true);
+    try {
+      const oldVideoTracks = currentStream.getVideoTracks();
+      const existingAudioTracks = currentStream.getAudioTracks();
+      let newStream: MediaStream | null = null;
+      try {
+        newStream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: nextFacing },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 30, max: 30 }
+          },
+          audio: false
+        });
+      } catch {
+        // Some mobile browsers require releasing the active lens before opening the other one
+        oldVideoTracks.forEach(t => {
+          try { t.stop(); } catch {}
+        });
+        newStream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: nextFacing },
+            width: { ideal: 1280 },
+            height: { ideal: 720 }
+          },
+          audio: false
+        });
+      }
+
+      const newVideoTrack = newStream.getVideoTracks()[0];
+      if (!newVideoTrack) {
+        newStream.getTracks().forEach(t => t.stop());
+        return;
+      }
+
+      // Replace video track across all connected peers seamlessly
+      await Promise.all(
+        Array.from(peersRef.current.values()).map(async ({ pc }) => {
+          try {
+            const videoSender = pc.getSenders().find(s => s.track?.kind === 'video');
+            if (videoSender) {
+              await videoSender.replaceTrack(newVideoTrack);
+              await applyVideoBitrateCap(pc);
+            }
+          } catch {}
+        })
+      );
+
+      oldVideoTracks.forEach(t => {
+        if (t.readyState !== 'ended') {
+          try { t.stop(); } catch {}
+        }
+      });
+
+      const mergedStream = new MediaStream([newVideoTrack, ...existingAudioTracks]);
+      localStreamRef.current = mergedStream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = mergedStream;
+        videoRef.current.play().catch(() => {});
+      }
+      setFacingMode(nextFacing);
+      applyZoomToTrack(newVideoTrack, zoomRef.current);
+    } catch (err: any) {
+      console.warn('Changement de caméra impossible:', err);
+    } finally {
+      setSwitchingCamera(false);
+    }
+  };
 
   // Toggle mic track live without reconnecting WebRTC
   useEffect(() => {
@@ -339,17 +483,10 @@ const SmartphoneCameraSenderView: React.FC<SmartphoneCameraSenderViewProps> = ({
     }
   }, [micEnabled]);
 
-  // Apply hardware camera zoom when supported
+  // Apply hardware camera zoom when supported (falls back to CSS scale on iOS Safari)
   useEffect(() => {
     const track = localStreamRef.current?.getVideoTracks()?.[0];
-    if (!track) return;
-    try {
-      const caps: any = track.getCapabilities?.();
-      if (caps?.zoom) {
-        const clamped = Math.max(caps.zoom.min || 1, Math.min(caps.zoom.max || 4, zoom));
-        track.applyConstraints({ advanced: [{ zoom: clamped } as any] }).catch(() => {});
-      }
-    } catch {}
+    applyZoomToTrack(track, zoom);
   }, [zoom]);
 
   const tallyBorder = isSingleFocused
@@ -384,7 +521,12 @@ const SmartphoneCameraSenderView: React.FC<SmartphoneCameraSenderViewProps> = ({
           width: '100%',
           height: '100%',
           objectFit: 'cover',
-          transform: facingMode === 'user' ? 'scaleX(-1)' : 'none',
+          transform: [
+            facingMode === 'user' ? 'scaleX(-1)' : '',
+            !hardwareZoomSupported && zoom > 1 ? `scale(${zoom})` : ''
+          ].filter(Boolean).join(' ') || 'none',
+          transformOrigin: 'center center',
+          transition: 'transform 0.15s ease',
           opacity: batterySaver ? 0.04 : 1,
           zIndex: 0
         }}
@@ -554,9 +696,10 @@ const SmartphoneCameraSenderView: React.FC<SmartphoneCameraSenderViewProps> = ({
         <div style={{ display: 'flex', justifyContent: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
           <button
             type="button"
-            onClick={() => setFacingMode(m => (m === 'environment' ? 'user' : 'environment'))}
+            disabled={switchingCamera}
+            onClick={handleSwitchCamera}
             className="btn btn-outline"
-            style={{ width: 'auto', padding: '0.55rem 0.9rem', fontSize: '0.8rem', background: 'rgba(255,255,255,0.1)', color: '#fff', borderColor: 'rgba(255,255,255,0.25)' }}
+            style={{ width: 'auto', padding: '0.55rem 0.9rem', fontSize: '0.8rem', background: 'rgba(255,255,255,0.1)', color: '#fff', borderColor: 'rgba(255,255,255,0.25)', opacity: switchingCamera ? 0.6 : 1 }}
           >
             <Camera size={16} /> {facingMode === 'environment' ? 'Caméra Arrière' : 'Caméra Avant'}
           </button>

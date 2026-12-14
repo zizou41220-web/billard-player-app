@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   CameraSignalingHandle,
-  RTC_ICE_CONFIG,
-  createCameraSignalingChannel
+  createCameraSignalingChannel,
+  getRtcIceConfig
 } from '../utils/multiCamDirector';
 
 interface WebRtcCameraPlayerProps {
@@ -36,9 +36,18 @@ export const WebRtcCameraPlayer: React.FC<WebRtcCameraPlayerProps> = ({
     let pc: RTCPeerConnection | null = null;
     let currentSessionId = '';
     let pendingIce: RTCIceCandidateInit[] = [];
+    let graceTimer: number | null = null;
     let signaling: CameraSignalingHandle | null = null;
 
+    const clearGraceTimer = () => {
+      if (graceTimer !== null) {
+        window.clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+    };
+
     const cleanupPc = () => {
+      clearGraceTimer();
       if (pc) {
         try {
           pc.ontrack = null;
@@ -69,11 +78,14 @@ export const WebRtcCameraPlayer: React.FC<WebRtcCameraPlayerProps> = ({
         cleanupPc();
         currentSessionId = sessionId;
 
-        const nextPc = new RTCPeerConnection(RTC_ICE_CONFIG);
+        const nextPc = new RTCPeerConnection(getRtcIceConfig());
+        const sessionIceQueue: RTCIceCandidateInit[] = [];
+        pendingIce = sessionIceQueue;
         pc = nextPc;
 
         nextPc.ontrack = (ev) => {
-          if (cancelled) return;
+          if (cancelled || pc !== nextPc) return;
+          clearGraceTimer();
           const remoteStream = ev.streams?.[0] || new MediaStream([ev.track]);
           if (videoRef.current) {
             videoRef.current.srcObject = remoteStream;
@@ -83,28 +95,49 @@ export const WebRtcCameraPlayer: React.FC<WebRtcCameraPlayerProps> = ({
         };
 
         nextPc.onicecandidate = (ev) => {
-          if (ev.candidate && signaling) {
+          if (ev.candidate && signaling && pc === nextPc) {
             signaling.sendIceCandidate(ev.candidate.toJSON(), 'receiver', sessionId, viewerId);
           }
         };
 
         nextPc.onconnectionstatechange = () => {
-          if (cancelled) return;
-          if (nextPc.connectionState === 'disconnected' || nextPc.connectionState === 'failed' || nextPc.connectionState === 'closed') {
+          if (cancelled || pc !== nextPc) return;
+          const st = nextPc.connectionState;
+          if (st === 'connected') {
+            clearGraceTimer();
+            return;
+          }
+          if (st === 'disconnected' || st === 'failed') {
+            try { nextPc.restartIce?.(); } catch {}
+            if (graceTimer === null) {
+              graceTimer = window.setTimeout(() => {
+                graceTimer = null;
+                if (cancelled || pc !== nextPc) return;
+                if (nextPc.connectionState !== 'connected') {
+                  setHasStream(false);
+                  signaling?.requestOffer(viewerId);
+                }
+              }, 5000);
+            }
+          } else if (st === 'closed') {
+            clearGraceTimer();
             setHasStream(false);
           }
         };
 
         try {
           await nextPc.setRemoteDescription(new RTCSessionDescription(sdp));
-          for (const cand of pendingIce) {
+          if (cancelled || pc !== nextPc) return;
+          for (const cand of sessionIceQueue) {
             try {
               await nextPc.addIceCandidate(new RTCIceCandidate(cand));
             } catch {}
           }
-          pendingIce = [];
+          sessionIceQueue.length = 0;
           const answer = await nextPc.createAnswer();
+          if (cancelled || pc !== nextPc) return;
           await nextPc.setLocalDescription(answer);
+          if (cancelled || pc !== nextPc) return;
           if (nextPc.localDescription && signaling) {
             signaling.sendAnswer(nextPc.localDescription, sessionId, viewerId);
           }
@@ -142,8 +175,11 @@ export const WebRtcCameraPlayer: React.FC<WebRtcCameraPlayerProps> = ({
     };
   }, [clubId, cameraId]);
 
+  const normalizedRot = ((rotation % 360) + 360) % 360;
+  const isQuarterTurn = normalizedRot === 90 || normalizedRot === 270;
+
   return (
-    <div style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', background: '#070A12', overflow: 'hidden' }}>
+    <div style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', background: '#070A12', overflow: 'hidden', containerType: 'size' }}>
       <video
         ref={videoRef}
         autoPlay
@@ -152,11 +188,21 @@ export const WebRtcCameraPlayer: React.FC<WebRtcCameraPlayerProps> = ({
         aria-label={title}
         style={{
           position: 'absolute',
-          inset: 0,
-          width: '100%',
-          height: '100%',
+          ...(isQuarterTurn
+            ? {
+                top: '50%',
+                left: '50%',
+                width: '100cqh',
+                height: '100cqw',
+                transform: `translate(-50%, -50%) rotate(${normalizedRot}deg) scale(${zoom})`
+              }
+            : {
+                inset: 0,
+                width: '100%',
+                height: '100%',
+                transform: `rotate(${normalizedRot}deg) scale(${zoom})`
+              }),
           objectFit: fill ? 'cover' : 'contain',
-          transform: `rotate(${rotation}deg) scale(${zoom})`,
           transformOrigin: 'center center',
           filter: videoFilter && videoFilter !== 'none' ? videoFilter : undefined,
           transition: 'transform 0.2s ease'

@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
 import { useStore } from '../store';
-import { Activity, Clock, Trophy, Lock, Award, Radio, ExternalLink, Play, Edit3, Users, ChevronDown, ChevronUp, Loader2, Video, X } from 'lucide-react';
+import { Activity, Clock, Trophy, Lock, Award, Radio, ExternalLink, Play, Edit3, Users, ChevronDown, ChevronUp, Loader2, Video, X, Share2, Check, Zap } from 'lucide-react';
 import TournamentBracketView from './TournamentBracketView';
 import LeaderboardView from './LeaderboardView';
 import MatchTimerBadge from './MatchTimerBadge';
 import { PlayerStatsModal } from './PlayerStatsDashboard';
+import { FriendlyMatchModal } from './ScanView';
 import { getTournamentQualificationStatus } from '../utils/qualifiers';
 import { isByeMatch, isFinalStageMatch, isRealFinishedMatch } from '../utils/bracket';
 import { computeTournamentScheduleContext, getMatchStakeInfo, sortTournamentMatchesForScheduling } from '../utils/matchScheduler';
@@ -35,6 +36,51 @@ const FeedView: React.FC = () => {
   const [expandedVideos, setExpandedVideos] = useState<Record<string, boolean>>({});
   const [feedNotice, setFeedNotice] = useState<string | null>(null);
   const [statsPlayerId, setStatsPlayerId] = useState<string | null>(null);
+  const [showFriendlyModal, setShowFriendlyModal] = useState(false);
+  const [copiedMatchId, setCopiedMatchId] = useState<string | null>(null);
+
+  const handleShareLiveMatch = async (m: Match) => {
+    if (typeof window === 'undefined') return;
+    const cleanPath = window.location.pathname.replace(/\/index\.html$/, '').replace(/\/+$/, '');
+    const base = (window.location.hostname === 'localhost' && __LAN_URL__)
+      ? __LAN_URL__.replace(/\/+$/, '')
+      : `${window.location.origin}${cleanPath}`;
+    const shareUrl = `${base}/?match=${encodeURIComponent(m.id)}&club=${encodeURIComponent(currentClub.id)}`;
+    const p1Name = players[m.player1Id]?.name || 'Joueur 1';
+    const p2Name = players[m.player2Id]?.name || 'Joueur 2';
+    const shareText = `🎱 Match en direct : ${p1Name} (${m.score1}) vs ${p2Name} (${m.score2}) — Suivez le score en live !`;
+
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: `${currentClub.name} — Match en direct`,
+          text: shareText,
+          url: shareUrl
+        });
+        return;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+      }
+    }
+
+    const payload = `${shareText}\n${shareUrl}`;
+    try {
+      await navigator.clipboard.writeText(payload);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = payload;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch { /* ignore */ }
+      document.body.removeChild(ta);
+    }
+    setCopiedMatchId(m.id);
+    setTimeout(() => {
+      setCopiedMatchId((prev) => (prev === m.id ? null : prev));
+    }, 2400);
+  };
 
   const isMe = (playerId?: string) => Boolean(currentUser && playerId && playerId === currentUser);
   const isMyMatch = (m: Match) => isMe(m.player1Id) || isMe(m.player2Id);
@@ -529,10 +575,20 @@ const FeedView: React.FC = () => {
           )}
 
           <div>
-            <h2 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.85rem', fontSize: '1.25rem' }}>
-              <Activity size={22} color="var(--accent-primary)" />
-              Live au Club
-            </h2>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', marginBottom: '0.85rem' }}>
+              <h2 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', margin: 0, fontSize: '1.25rem' }}>
+                <Activity size={22} color="var(--accent-primary)" />
+                Live au Club
+              </h2>
+              <button
+                type="button"
+                className="btn btn-outline btn-inline"
+                onClick={() => setShowFriendlyModal(true)}
+                style={{ padding: '5px 10px', fontSize: '0.76rem', fontWeight: 800, gap: '4px', borderRadius: '10px' }}
+              >
+                <Zap size={13} /> Défi Libre
+              </button>
+            </div>
 
             {liveMatches.length === 0 ? (
               <div className="glass-card" style={{ textAlign: 'center', padding: '1.35rem', color: '#CCFBF1' }}>
@@ -579,6 +635,16 @@ const FeedView: React.FC = () => {
                           {mine && (
                             <span style={{ background: 'rgba(16, 185, 129, 0.25)', color: '#34D399', border: '1px solid rgba(52, 211, 153, 0.5)', padding: '1px 7px', borderRadius: '6px', fontSize: '0.7rem', fontWeight: 900 }}>
                               Mon match
+                            </span>
+                          )}
+                          {m.isFriendly && (
+                            <span style={{ background: 'rgba(56, 189, 248, 0.2)', color: '#38bdf8', border: '1px solid rgba(56, 189, 248, 0.45)', padding: '1px 7px', borderRadius: '6px', fontSize: '0.7rem', fontWeight: 800 }}>
+                              ⚡ Libre
+                            </span>
+                          )}
+                          {m.forfeitPlayerId && (
+                            <span style={{ background: 'rgba(239, 68, 68, 0.22)', color: '#fca5a5', border: '1px solid rgba(239, 68, 68, 0.45)', padding: '1px 6px', borderRadius: '6px', fontSize: '0.68rem', fontWeight: 900 }}>
+                              WO
                             </span>
                           )}
                           {formatLabel && (
@@ -680,6 +746,23 @@ const FeedView: React.FC = () => {
                             {isVideoOpen ? 'Masquer' : 'Regarder le direct'}
                           </button>
                         )}
+
+                        <button
+                          type="button"
+                          className="btn btn-surface btn-inline"
+                          onClick={() => handleShareLiveMatch(m)}
+                          style={{
+                            padding: '0.55rem 0.75rem',
+                            fontSize: '0.78rem',
+                            fontWeight: 800,
+                            borderRadius: '12px',
+                            gap: '4px'
+                          }}
+                          title="Partager ce match sur Facebook ou WhatsApp"
+                        >
+                          {copiedMatchId === m.id ? <Check size={14} color="#34D399" /> : <Share2 size={14} />}
+                          {copiedMatchId === m.id ? 'Copié' : 'Partager'}
+                        </button>
                       </div>
 
                       {hasLiveVideo && isVideoOpen && (
@@ -819,9 +902,19 @@ const FeedView: React.FC = () => {
                         border: mine ? '1.5px solid #34D399' : '1px solid rgba(45, 212, 191, 0.2)'
                       }}
                     >
-                      {timeLabel && (
-                        <div style={{ fontSize: '0.7rem', color: '#CCFBF1', textAlign: 'center', fontWeight: 600 }}>
-                          Terminé : {timeLabel}
+                      {(timeLabel || m.isFriendly || m.forfeitPlayerId) && (
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', flexWrap: 'wrap', fontSize: '0.7rem', color: '#CCFBF1', fontWeight: 600 }}>
+                          {timeLabel && <span>Terminé : {timeLabel}</span>}
+                          {m.isFriendly && (
+                            <span style={{ background: 'rgba(56, 189, 248, 0.2)', color: '#38bdf8', border: '1px solid rgba(56, 189, 248, 0.45)', padding: '0 6px', borderRadius: '5px', fontSize: '0.66rem', fontWeight: 800 }}>
+                              ⚡ Libre
+                            </span>
+                          )}
+                          {m.forfeitPlayerId && (
+                            <span style={{ background: 'rgba(239, 68, 68, 0.22)', color: '#fca5a5', border: '1px solid rgba(239, 68, 68, 0.45)', padding: '0 6px', borderRadius: '5px', fontSize: '0.66rem', fontWeight: 900 }}>
+                              WO
+                            </span>
+                          )}
                         </div>
                       )}
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.4rem', fontSize: '0.92rem' }}>
@@ -846,6 +939,9 @@ const FeedView: React.FC = () => {
 
       {statsPlayerId && (
         <PlayerStatsModal playerId={statsPlayerId} onClose={() => setStatsPlayerId(null)} />
+      )}
+      {showFriendlyModal && (
+        <FriendlyMatchModal onClose={() => setShowFriendlyModal(false)} />
       )}
     </div>
   );

@@ -51,6 +51,7 @@ export const extractWebRtcCamFromStreamUrl = (streamUrl?: string): string => {
  * - youtube.com/embed/VIDEO_ID
  * - youtube.com/shorts/VIDEO_ID
  * - youtube.com/channel/CHANNEL_ID/live
+ * - youtube.com/@handle/live
  * - Raw <iframe> code pasted by user
  * - facebook.com / fb.watch
  * - twitch.tv
@@ -88,6 +89,12 @@ export const formatEmbedVideoUrl = (rawUrl: string): string => {
     const channelMatch = url.match(/youtube\.com\/channel\/([a-zA-Z0-9_-]+)/);
     if (channelMatch && channelMatch[1]) {
       return `https://www.youtube-nocookie.com/embed/live_stream?channel=${channelMatch[1]}&autoplay=1&mute=1&playsinline=1&rel=0`;
+    }
+
+    // 3b. YouTube Handle Live (e.g. youtube.com/@MonClubBillard/live)
+    const handleMatch = url.match(/youtube\.com\/(@[a-zA-Z0-9._-]+)(?:\/live)?(?:[?#]|\/?$)/);
+    if (handleMatch && handleMatch[1]) {
+      return `https://www.youtube-nocookie.com/embed/live_stream?channel=${encodeURIComponent(handleMatch[1])}&autoplay=1&mute=1&playsinline=1&rel=0`;
     }
 
     // 4. If already an embed URL
@@ -136,6 +143,14 @@ export const normalizePublicLiveUrl = (rawUrl: string): string => {
     const pathMatch = url.match(/(?:youtu\.be\/|youtube\.com\/(?:live|embed|shorts|video|v)\/)([a-zA-Z0-9_-]{11})/);
     if (pathMatch && pathMatch[1]) {
       return `https://www.youtube.com/watch?v=${pathMatch[1]}`;
+    }
+    const channelMatch = url.match(/youtube\.com\/channel\/([a-zA-Z0-9_-]+)/);
+    if (channelMatch && channelMatch[1]) {
+      return `https://www.youtube.com/channel/${channelMatch[1]}/live`;
+    }
+    const handleMatch = url.match(/youtube\.com\/(@[a-zA-Z0-9._-]+)(?:\/live)?(?:[?#]|\/?$)/);
+    if (handleMatch && handleMatch[1]) {
+      return `https://www.youtube.com/${handleMatch[1]}/live`;
     }
   }
   return url;

@@ -1,10 +1,448 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { useStore } from '../store';
-import { ScanLine, Loader2, AlertCircle, Play, Edit3, ChevronDown, ChevronUp, X } from 'lucide-react';
+import {
+  ScanLine,
+  Loader2,
+  AlertCircle,
+  Play,
+  Edit3,
+  ChevronDown,
+  ChevronUp,
+  X,
+  Zap,
+  Search,
+  Check,
+  Video
+} from 'lucide-react';
 import { Scanner } from '@yudiel/react-qr-scanner';
 import { fetchFreshMatchForLaunch } from '../sync';
 import { getClubLogoUrl, defaultClubLogo } from '../utils/logo';
+import { getPlayerAvatar } from '../utils/avatar';
 import { Match, Table } from '../types';
+
+export interface FriendlyMatchModalProps {
+  onClose: () => void;
+}
+
+const FRIENDLY_DISTANCES = [3, 5, 7, 9] as const;
+
+export const FriendlyMatchModal: React.FC<FriendlyMatchModalProps> = ({ onClose }) => {
+  const { players, tables, currentUser, createFriendlyMatch } = useStore();
+
+  const sortedPlayers = useMemo(() => {
+    return Object.values(players)
+      .filter((p) => Boolean(p && p.id))
+      .sort((a, b) => a.name.localeCompare(b.name, 'fr', { sensitivity: 'base' }));
+  }, [players]);
+
+  const freeTables = useMemo(() => {
+    return Object.values(tables)
+      .filter((t) => t && t.status === 'free')
+      .sort((a, b) => a.number - b.number);
+  }, [tables]);
+
+  const initialP1 = currentUser && players[currentUser] ? currentUser : '';
+  const [player1Id, setPlayer1Id] = useState<string>(initialP1);
+  const [player2Id, setPlayer2Id] = useState<string>('');
+  const [activeSlot, setActiveSlot] = useState<'p1' | 'p2'>(initialP1 ? 'p2' : 'p1');
+  const [search, setSearch] = useState('');
+  const [targetSets, setTargetSets] = useState<number>(5);
+  const [tableId, setTableId] = useState<string>('');
+  const [liveStreamUrl, setLiveStreamUrl] = useState<string>('');
+  const [showVideoInput, setShowVideoInput] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const filteredPlayers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return sortedPlayers;
+    return sortedPlayers.filter((p) => p.name.toLowerCase().includes(q));
+  }, [sortedPlayers, search]);
+
+  const handleSelectPlayer = (id: string) => {
+    setErrorMsg(null);
+    if (activeSlot === 'p1') {
+      if (id === player2Id) return;
+      setPlayer1Id(id);
+      if (!player2Id) {
+        setActiveSlot('p2');
+        setSearch('');
+      }
+    } else {
+      if (id === player1Id) return;
+      setPlayer2Id(id);
+      setSearch('');
+    }
+  };
+
+  const canStart = Boolean(player1Id && player2Id && player1Id !== player2Id);
+
+  const handleStart = () => {
+    if (!canStart) {
+      setErrorMsg('Sélectionnez deux joueurs différents pour lancer le match.');
+      return;
+    }
+    const createdId = createFriendlyMatch(
+      player1Id,
+      player2Id,
+      targetSets,
+      tableId || undefined,
+      liveStreamUrl.trim() || undefined
+    );
+    if (!createdId) {
+      setErrorMsg('Impossible de créer le match libre pour le moment.');
+      return;
+    }
+    onClose();
+  };
+
+  const p1 = player1Id ? players[player1Id] : undefined;
+  const p2 = player2Id ? players[player2Id] : undefined;
+
+  return (
+    <div
+      onClick={onClose}
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 5000,
+        background: 'rgba(0, 8, 6, 0.8)',
+        backdropFilter: 'blur(8px)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: '0.85rem'
+      }}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="glass-card stats-modal-pop"
+        style={{
+          width: '100%',
+          maxWidth: '440px',
+          maxHeight: '92dvh',
+          overflowY: 'auto',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '0.95rem',
+          padding: '1.15rem',
+          position: 'relative',
+          color: '#FFFFFF'
+        }}
+      >
+        {/* Header */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <Zap size={20} color="#FBBF24" />
+            <h3 style={{ margin: 0, fontSize: '1.08rem', fontWeight: 900, color: '#FFFFFF' }}>
+              Match Libre / Défi Club
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Fermer"
+            style={{
+              background: 'rgba(255,255,255,0.1)',
+              border: '1px solid rgba(255,255,255,0.22)',
+              color: '#FFFFFF',
+              width: '30px',
+              height: '30px',
+              borderRadius: '50%',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              cursor: 'pointer'
+            }}
+          >
+            <X size={15} />
+          </button>
+        </div>
+
+        <p style={{ margin: 0, fontSize: '0.78rem', color: '#CCFBF1' }}>
+          Défiez un membre hors tournoi — le score et les statistiques seront enregistrés dans le club.
+        </p>
+
+        {/* Player 1 & Player 2 Slot Cards */}
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.55rem' }}>
+          <button
+            type="button"
+            onClick={() => setActiveSlot('p1')}
+            style={{
+              textAlign: 'left',
+              padding: '0.6rem 0.7rem',
+              borderRadius: '12px',
+              background: activeSlot === 'p1' ? 'rgba(251, 191, 36, 0.18)' : 'rgba(0, 0, 0, 0.28)',
+              border: `1.5px solid ${activeSlot === 'p1' ? '#FBBF24' : 'rgba(45, 212, 191, 0.3)'}`,
+              color: '#FFFFFF',
+              cursor: 'pointer',
+              fontFamily: 'inherit',
+              minWidth: 0
+            }}
+          >
+            <div style={{ fontSize: '0.68rem', fontWeight: 800, color: '#FBBF24', marginBottom: '2px' }}>
+              JOUEUR 1 {activeSlot === 'p1' ? '• actif' : ''}
+            </div>
+            <div style={{
+              fontSize: '0.88rem',
+              fontWeight: 800,
+              color: p1 ? '#FFFFFF' : '#CCFBF1',
+              opacity: p1 ? 1 : 0.7,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap'
+            }}>
+              {p1 ? p1.name : 'Choisir…'}
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSlot('p2')}
+            style={{
+              textAlign: 'left',
+              padding: '0.6rem 0.7rem',
+              borderRadius: '12px',
+              background: activeSlot === 'p2' ? 'rgba(16, 185, 129, 0.22)' : 'rgba(0, 0, 0, 0.28)',
+              border: `1.5px solid ${activeSlot === 'p2' ? '#34D399' : 'rgba(45, 212, 191, 0.3)'}`,
+              color: '#FFFFFF',
+              cursor: 'pointer',
+              fontFamily: 'inherit',
+              minWidth: 0
+            }}
+          >
+            <div style={{ fontSize: '0.68rem', fontWeight: 800, color: '#34D399', marginBottom: '2px' }}>
+              JOUEUR 2 {activeSlot === 'p2' ? '• actif' : ''}
+            </div>
+            <div style={{
+              fontSize: '0.88rem',
+              fontWeight: 800,
+              color: p2 ? '#FFFFFF' : '#CCFBF1',
+              opacity: p2 ? 1 : 0.7,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap'
+            }}>
+              {p2 ? p2.name : 'Choisir…'}
+            </div>
+          </button>
+        </div>
+
+        {/* Quick Search + Club Players Picker */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+          <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+            <Search size={15} color="#CCFBF1" style={{ position: 'absolute', left: '11px', pointerEvents: 'none' }} />
+            <input
+              type="text"
+              className="input-field"
+              placeholder={activeSlot === 'p1' ? 'Chercher Joueur 1…' : 'Chercher Joueur 2…'}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              style={{ padding: '0.6rem 0.8rem 0.6rem 34px', fontSize: '0.85rem' }}
+            />
+          </div>
+
+          {sortedPlayers.length < 2 ? (
+            <div style={{ fontSize: '0.8rem', color: '#FDE68A', textAlign: 'center', padding: '0.6rem' }}>
+              Il faut au moins 2 joueurs inscrits dans le club pour lancer un défi.
+            </div>
+          ) : (
+            <div style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.35rem',
+              maxHeight: '165px',
+              overflowY: 'auto',
+              paddingRight: '2px'
+            }}>
+              {filteredPlayers.map((pl) => {
+                const isP1 = pl.id === player1Id;
+                const isP2 = pl.id === player2Id;
+                const isBlocked = (activeSlot === 'p1' && isP2) || (activeSlot === 'p2' && isP1);
+                const isCurrentSlot = (activeSlot === 'p1' && isP1) || (activeSlot === 'p2' && isP2);
+                const isPrestige = pl.level === 'Prestige' || pl.level === 'Confirmé';
+
+                return (
+                  <button
+                    key={pl.id}
+                    type="button"
+                    disabled={isBlocked}
+                    onClick={() => handleSelectPlayer(pl.id)}
+                    style={{
+                      width: '100%',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '0.6rem',
+                      padding: '0.45rem 0.65rem',
+                      borderRadius: '10px',
+                      background: isCurrentSlot
+                        ? 'rgba(16, 185, 129, 0.28)'
+                        : 'rgba(0, 0, 0, 0.25)',
+                      border: `1px solid ${isCurrentSlot ? '#34D399' : 'rgba(255,255,255,0.08)'}`,
+                      color: '#FFFFFF',
+                      opacity: isBlocked ? 0.42 : 1,
+                      cursor: isBlocked ? 'not-allowed' : 'pointer',
+                      fontFamily: 'inherit',
+                      textAlign: 'left'
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', minWidth: 0 }}>
+                      <img
+                        src={getPlayerAvatar(pl)}
+                        alt={pl.name}
+                        style={{
+                          width: '28px',
+                          height: '28px',
+                          borderRadius: '50%',
+                          objectFit: 'cover',
+                          flexShrink: 0,
+                          border: `1.5px solid ${isPrestige ? '#ffd700' : 'var(--accent-primary)'}`
+                        }}
+                      />
+                      <span style={{
+                        fontSize: '0.84rem',
+                        fontWeight: 700,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap'
+                      }}>
+                        {pl.name}
+                      </span>
+                    </div>
+                    <span style={{ fontSize: '0.7rem', fontWeight: 800, color: isP1 ? '#FBBF24' : isP2 ? '#34D399' : '#CCFBF1', flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                      {isP1 ? <><Check size={12} /> J1</> : isP2 ? <><Check size={12} /> J2</> : (isPrestige ? '👑' : '🎯')}
+                    </span>
+                  </button>
+                );
+              })}
+              {filteredPlayers.length === 0 && (
+                <div style={{ fontSize: '0.78rem', color: '#CCFBF1', textAlign: 'center', padding: '0.6rem' }}>
+                  Aucun joueur trouvé.
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Distance (1-tap chips: 3, 5, 7, 9 winning sets) */}
+        <div>
+          <div style={{ fontSize: '0.75rem', fontWeight: 800, color: '#CCFBF1', marginBottom: '0.4rem' }}>
+            Distance (manches gagnantes)
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '0.45rem' }}>
+            {FRIENDLY_DISTANCES.map((dist) => {
+              const selected = targetSets === dist;
+              return (
+                <button
+                  key={dist}
+                  type="button"
+                  onClick={() => setTargetSets(dist)}
+                  style={{
+                    padding: '0.55rem 0.3rem',
+                    borderRadius: '10px',
+                    border: `1.5px solid ${selected ? '#FBBF24' : 'rgba(45, 212, 191, 0.3)'}`,
+                    background: selected ? 'linear-gradient(135deg, #FBBF24, #10B981)' : 'rgba(0, 0, 0, 0.28)',
+                    color: selected ? '#041311' : '#FFFFFF',
+                    fontWeight: 900,
+                    fontSize: '0.9rem',
+                    cursor: 'pointer',
+                    fontFamily: 'inherit'
+                  }}
+                >
+                  {dist}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Optional Free Table Selector */}
+        <div>
+          <label
+            htmlFor="friendly-table-select"
+            style={{ display: 'block', fontSize: '0.75rem', fontWeight: 800, color: '#CCFBF1', marginBottom: '0.35rem' }}
+          >
+            Billard (optionnel)
+          </label>
+          <select
+            id="friendly-table-select"
+            className="input-field"
+            value={tableId}
+            onChange={(e) => setTableId(e.target.value)}
+            style={{ padding: '0.6rem 0.8rem', fontSize: '0.84rem' }}
+          >
+            <option value="" style={{ background: '#072e29', color: '#FFFFFF' }}>Aucun / Table libre hors suivi</option>
+            {freeTables.map((t) => (
+              <option key={t.id} value={t.id} style={{ background: '#072e29', color: '#FFFFFF' }}>
+                {t.name || `Billard ${t.number}`} (Libre)
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Optional Live Stream URL */}
+        <div>
+          <button
+            type="button"
+            onClick={() => setShowVideoInput((v) => !v)}
+            style={{
+              background: 'transparent',
+              border: 'none',
+              color: '#CCFBF1',
+              fontSize: '0.76rem',
+              fontWeight: 700,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '5px',
+              cursor: 'pointer',
+              padding: 0
+            }}
+          >
+            <Video size={14} color="#34D399" />
+            Lien vidéo live (optionnel)
+            {showVideoInput ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          </button>
+
+          {showVideoInput && (
+            <input
+              type="url"
+              className="input-field"
+              placeholder="URL Facebook Live, YouTube ou caméra WebRTC…"
+              value={liveStreamUrl}
+              onChange={(e) => setLiveStreamUrl(e.target.value)}
+              style={{ marginTop: '0.45rem', padding: '0.6rem 0.8rem', fontSize: '0.82rem' }}
+            />
+          )}
+        </div>
+
+        {errorMsg && (
+          <div style={{
+            fontSize: '0.8rem',
+            fontWeight: 700,
+            color: '#fca5a5',
+            background: 'rgba(239, 68, 68, 0.16)',
+            border: '1px solid rgba(239, 68, 68, 0.45)',
+            borderRadius: '10px',
+            padding: '0.55rem 0.75rem'
+          }}>
+            {errorMsg}
+          </div>
+        )}
+
+        {/* Submit */}
+        <button
+          type="button"
+          className="btn btn-neon"
+          disabled={!canStart}
+          onClick={handleStart}
+          style={{ width: '100%', justifyContent: 'center', padding: '0.85rem 1rem', fontSize: '0.95rem' }}
+        >
+          🎱 Démarrer le match ({targetSets} manches)
+        </button>
+      </div>
+    </div>
+  );
+};
 
 const ScanView: React.FC = () => {
   const { startTournamentMatch, currentClub, setClub, tables, matches, players, tournaments, currentUser } = useStore();
@@ -12,6 +450,7 @@ const ScanView: React.FC = () => {
   const [isScanning, setIsScanning] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [showManualInput, setShowManualInput] = useState(false);
+  const [showFriendlyModal, setShowFriendlyModal] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'error' | 'info'; message: string } | null>(null);
   const lastScanRef = useRef<{ value: string; at: number }>({ value: '', at: 0 });
 
@@ -65,6 +504,16 @@ const ScanView: React.FC = () => {
         return;
       }
 
+      if (match.status === 'finished') {
+        setFeedback({ type: 'info', message: 'Ce match est déjà terminé.' });
+        return;
+      }
+
+      if (match.status === 'playing') {
+        useStore.setState({ activeMatchId: match.id });
+        return;
+      }
+
       const effectiveTableId =
         match.tableId ||
         tableId ||
@@ -75,16 +524,6 @@ const ScanView: React.FC = () => {
           type: 'info',
           message: "Ce match n'a pas encore de billard assigné. Patientez qu'une table se libère."
         });
-        return;
-      }
-
-      if (match.status === 'finished') {
-        setFeedback({ type: 'info', message: 'Ce match est déjà terminé.' });
-        return;
-      }
-
-      if (match.status === 'playing') {
-        useStore.setState({ activeMatchId: match.id });
         return;
       }
 
@@ -176,7 +615,7 @@ const ScanView: React.FC = () => {
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', minHeight: '100%', gap: '1.25rem', paddingTop: '0.25rem' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', minHeight: '100%', gap: '1.1rem', paddingTop: '0.25rem' }}>
       <div style={{ textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
         <div style={{
           background: '#ffffff',
@@ -186,22 +625,32 @@ const ScanView: React.FC = () => {
           alignItems: 'center',
           justifyContent: 'center',
           boxShadow: '0 8px 24px rgba(0,0,0,0.35)',
-          marginBottom: '0.8rem'
+          marginBottom: '0.75rem'
         }}>
           <img
             src={getClubLogoUrl(currentClub.logoUrl)}
             alt={currentClub.name}
-            style={{ height: '56px', objectFit: 'contain' }}
+            style={{ height: '54px', objectFit: 'contain' }}
             onError={(e) => { e.currentTarget.src = defaultClubLogo; }}
           />
         </div>
-        <h1 className="text-gradient" style={{ fontSize: '1.85rem', margin: 0, fontWeight: 900 }}>
+        <h1 className="text-gradient" style={{ fontSize: '1.8rem', margin: 0, fontWeight: 900 }}>
           {currentClub.name.toUpperCase()}
         </h1>
-        <p style={{ color: 'var(--text-muted)', marginTop: '0.35rem', fontSize: '0.88rem' }}>
-          Scannez le QR code du billard ou choisissez votre table
+        <p style={{ color: 'var(--text-muted)', marginTop: '0.3rem', fontSize: '0.86rem' }}>
+          Scannez le QR code du billard, choisissez votre table ou lancez un défi
         </p>
       </div>
+
+      {/* Prominent Friendly Match / Club Challenge CTA */}
+      <button
+        type="button"
+        className="btn btn-neon"
+        onClick={() => setShowFriendlyModal(true)}
+        style={{ width: '100%', justifyContent: 'center', padding: '0.85rem 1.1rem', fontSize: '0.96rem' }}
+      >
+        <Zap size={18} /> ⚡ Match Libre / Défi
+      </button>
 
       {/* Inline Feedback Banner (replaces blocking alert()) */}
       {feedback && (
@@ -250,23 +699,23 @@ const ScanView: React.FC = () => {
             display: 'flex',
             flexDirection: 'column',
             alignItems: 'center',
-            gap: '0.9rem',
-            padding: '1.5rem',
+            gap: '0.85rem',
+            padding: '1.35rem',
             cursor: 'pointer',
             fontFamily: 'inherit'
           }}
         >
           <div style={{
-            width: '96px',
-            height: '96px',
-            borderRadius: '22px',
+            width: '86px',
+            height: '86px',
+            borderRadius: '20px',
             border: '2px dashed var(--accent-primary)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
             color: 'var(--accent-primary)'
           }}>
-            <ScanLine size={42} />
+            <ScanLine size={38} />
           </div>
           <span className="btn btn-outline" style={{ width: '100%', justifyContent: 'center' }}>
             Ouvrir l&apos;appareil photo
@@ -317,7 +766,7 @@ const ScanView: React.FC = () => {
         </div>
       )}
 
-      {/* 1-Tap Clickable List of Ready / Live Tables (replaces raw JSON fallback) */}
+      {/* 1-Tap Clickable List of Ready / Live Tables */}
       <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', padding: '1rem' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
           <h3 style={{ margin: 0, fontSize: '0.92rem', fontWeight: 800, color: '#FFFFFF' }}>
@@ -367,6 +816,7 @@ const ScanView: React.FC = () => {
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.4rem' }}>
                     <span style={{ fontWeight: 800, fontSize: '0.8rem', color: isPending ? '#FBBF24' : '#34D399' }}>
                       {table.name || `Billard ${table.number}`}
+                      {match.isFriendly && ' • ⚡ Libre'}
                       {isMine && ' • MON MATCH'}
                     </span>
                     <span style={{
@@ -450,6 +900,8 @@ const ScanView: React.FC = () => {
           </div>
         )}
       </div>
+
+      {showFriendlyModal && <FriendlyMatchModal onClose={() => setShowFriendlyModal(false)} />}
     </div>
   );
 };

@@ -1,4 +1,5 @@
 import { Match, Player, PlayerStats, Tournament } from '../types';
+import { isByeMatch } from './bracket';
 
 export type FullPlayerStats = Required<
   Pick<
@@ -40,6 +41,7 @@ export function createDefaultPlayerStats(): FullPlayerStats {
     matchesPlayed: 0,
     wins: 0,
     losses: 0,
+    draws: 0,
     winRate: 0,
     setsWon: 0,
     setsLost: 0,
@@ -110,7 +112,7 @@ export function computeAllPlayersStats(
   const secondTourMap: Record<string, Set<string>> = {};
   const thirdTourMap: Record<string, Set<string>> = {};
   const h2hMap: Record<string, Record<string, { played: number; wins: number; losses: number }>> = {};
-  const recentMatchesMap: Record<string, { time: number; won: boolean }[]> = {};
+  const recentMatchesMap: Record<string, { time: number; result: 'W' | 'L' | 'D' }[]> = {};
 
   Object.keys(statsMap).forEach(id => {
     tourMap[id] = new Set();
@@ -134,14 +136,12 @@ export function computeAllPlayersStats(
     });
   }
 
-  // 3. Filtrer et ordonner tous les matchs terminés
+  // 3. Filtrer et ordonner tous les matchs terminés (unifié avec isByeMatch)
   const finishedMatches = Object.values(matches).filter(m => {
     if (!m) return false;
     if (m.status !== 'finished') return false;
     if (!m.player1Id || !m.player2Id) return false;
-    if (m.player2Id === 'BYE' || m.player1Id === 'BYE') return false;
-    if (m.player1Id.toUpperCase().includes('BYE') || m.player2Id.toUpperCase().includes('BYE')) return false;
-    if (m.player1Id.toUpperCase().includes('BLANC') || m.player2Id.toUpperCase().includes('BLANC')) return false;
+    if (isByeMatch(m)) return false;
     return true;
   });
 
@@ -181,16 +181,19 @@ export function computeAllPlayersStats(
       s1.setsWon += (m.score1 || 0);
       s1.setsLost += (m.score2 || 0);
       const won = winnerId === p1Id;
+      const lost = winnerId === p2Id;
       if (won) {
         s1.wins++;
         if (isPlayerPrestige(p2Id)) {
           s1.prestigeWins++;
         }
-      } else if (winnerId === p2Id) {
+      } else if (lost) {
         s1.losses++;
+      } else {
+        s1.draws = (s1.draws || 0) + 1;
       }
 
-      recentMatchesMap[p1Id]?.push({ time: matchTime, won });
+      recentMatchesMap[p1Id]?.push({ time: matchTime, result: won ? 'W' : (lost ? 'L' : 'D') });
 
       if (m.tournamentId) {
         tourMap[p1Id]?.add(m.tournamentId);
@@ -211,16 +214,19 @@ export function computeAllPlayersStats(
       s2.setsWon += (m.score2 || 0);
       s2.setsLost += (m.score1 || 0);
       const won = winnerId === p2Id;
+      const lost = winnerId === p1Id;
       if (won) {
         s2.wins++;
         if (isPlayerPrestige(p1Id)) {
           s2.prestigeWins++;
         }
-      } else if (winnerId === p1Id) {
+      } else if (lost) {
         s2.losses++;
+      } else {
+        s2.draws = (s2.draws || 0) + 1;
       }
 
-      recentMatchesMap[p2Id]?.push({ time: matchTime, won });
+      recentMatchesMap[p2Id]?.push({ time: matchTime, result: won ? 'W' : (lost ? 'L' : 'D') });
 
       if (m.tournamentId) {
         tourMap[p2Id]?.add(m.tournamentId);
@@ -331,9 +337,9 @@ export function computeAllPlayersStats(
     // Calcul des points selon le nouveau barème officiel
     s.points = calculatePlayerClubPoints(s);
 
-    // Forme récente (derniers 5 matchs)
+    // Forme récente (derniers 5 matchs : W = Victoire, L = Défaite, D = Nul)
     const recents = recentMatchesMap[pId] || [];
-    s.recentForm = recents.slice(-5).map(r => r.won ? 'W' : 'L');
+    s.recentForm = recents.slice(-5).map(r => r.result);
 
     // Rivalités H2H (Bête Noire & Partenaire / Rival le plus fréquent)
     const opponents = h2hMap[pId] || {};

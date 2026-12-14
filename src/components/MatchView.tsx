@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useStore } from '../store';
-import { ArrowLeft, ArrowUpDown, CheckCircle2, Flag, Minus, Plus, Radio } from 'lucide-react';
+import { ArrowLeft, ArrowUpDown, Check, CheckCircle2, Flag, Minus, Plus, Radio, Share2 } from 'lucide-react';
 import { getMatchScoringRules, resolveMatchDurationMinutes } from '../utils/rules';
 import { isFinalStageMatch } from '../utils/bracket';
 import MatchTimerBadge from './MatchTimerBadge';
@@ -52,6 +52,7 @@ const MatchView: React.FC = () => {
   const [animScore2, setAnimScore2] = useState(false);
   const [showCelebration, setShowCelebration] = useState(false);
   const [showFinishModal, setShowFinishModal] = useState(false);
+  const [shareCopied, setShareCopied] = useState(false);
 
   const prevScore1 = useRef(score1);
   const prevScore2 = useRef(score2);
@@ -228,6 +229,45 @@ const MatchView: React.FC = () => {
     finishMatch();
   };
 
+  const handleShareMatch = async () => {
+    if (typeof window === 'undefined') return;
+    const cleanPath = window.location.pathname.replace(/\/index\.html$/, '').replace(/\/+$/, '');
+    const base = (window.location.hostname === 'localhost' && __LAN_URL__)
+      ? __LAN_URL__.replace(/\/+$/, '')
+      : `${window.location.origin}${cleanPath}`;
+    const shareUrl = `${base}/?match=${encodeURIComponent(match.id)}&club=${encodeURIComponent(currentClub.id)}`;
+    const shareText = `🎱 Match en direct : ${p1Data.name} (${score1}) vs ${p2Data.name} (${score2}) — Suivez le score en live !`;
+
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: `${currentClub.name} — Match en direct`,
+          text: shareText,
+          url: shareUrl
+        });
+        return;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+      }
+    }
+
+    const payload = `${shareText}\n${shareUrl}`;
+    try {
+      await navigator.clipboard.writeText(payload);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = payload;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch { /* ignore */ }
+      document.body.removeChild(ta);
+    }
+    setShareCopied(true);
+    setTimeout(() => setShareCopied(false), 2400);
+  };
+
   const stageLabel = getStageBadge(match.stage);
 
   // Build top & bottom player slots according to swap state
@@ -315,6 +355,20 @@ const MatchView: React.FC = () => {
             </span>
           </div>
 
+          {match.isFriendly && (
+            <span style={{
+              background: 'rgba(56, 189, 248, 0.18)',
+              color: '#38bdf8',
+              padding: '2px 8px',
+              borderRadius: '12px',
+              fontSize: '0.72rem',
+              fontWeight: 800,
+              border: '1px solid rgba(56, 189, 248, 0.45)'
+            }}>
+              ⚡ MATCH LIBRE
+            </span>
+          )}
+
           {stageLabel && (
             <span style={{
               background: 'rgba(255, 215, 0, 0.2)',
@@ -367,7 +421,7 @@ const MatchView: React.FC = () => {
           )}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', marginLeft: 'auto' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', marginLeft: 'auto', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
           <MatchTimerBadge
             startTime={match.startTime}
             durationMinutes={match.durationMinutes ?? resolveMatchDurationMinutes(match, tournament)}
@@ -389,6 +443,21 @@ const MatchView: React.FC = () => {
               {table.name || (table.number ? `Table ${table.number}` : 'Billard')}
             </div>
           )}
+          <button
+            type="button"
+            onClick={handleShareMatch}
+            className="btn btn-outline btn-inline"
+            style={{
+              padding: '4px 8px',
+              fontSize: '0.74rem',
+              gap: '4px',
+              borderRadius: '9px'
+            }}
+            title="Partager le lien du match en direct (WhatsApp / Facebook)"
+          >
+            {shareCopied ? <Check size={13} /> : <Share2 size={13} />}
+            {shareCopied ? 'Copié' : 'Partager'}
+          </button>
           <span style={{
             fontSize: '0.65rem',
             color: '#FBBF24',
@@ -419,7 +488,7 @@ const MatchView: React.FC = () => {
           flexShrink: 0
         }}>
           <CheckCircle2 size={18} />
-          Match terminé ({score1} - {score2}){winnerPreview ? ` • Vainqueur : ${winnerPreview}` : ''}
+          Match terminé ({score1} - {score2}){match.forfeitPlayerId ? ' • WO' : ''}{winnerPreview ? ` • Vainqueur : ${winnerPreview}` : ''}
         </div>
       )}
 

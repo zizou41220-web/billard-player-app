@@ -8,7 +8,7 @@ import {
   XCircle, Minus, Plus, Edit2, ArrowUpDown, Sparkles, RefreshCw,
   Radio, Tv, Trash2, Shuffle,
   Search, X, Volume2, VolumeX, Clock, UserPlus,
-  Sun, Moon, MoreHorizontal
+  Sun, Moon, MoreHorizontal, Download, Upload, Flag, Undo2, Bookmark, FileSpreadsheet, Image as ImageIcon
 } from 'lucide-react';
 import TournamentBracketView from './TournamentBracketView';
 import LeaderboardView from './LeaderboardView';
@@ -29,8 +29,23 @@ import {
   getSelectedVoiceURI,
   setSelectedVoiceURI,
   getActiveFrenchVoiceLabel,
+  getVoiceTarget,
+  setVoiceTarget,
+  VoiceTarget,
   FrenchVoiceOption
 } from '../utils/voiceAnnouncer';
+import {
+  loadTournamentPresets,
+  saveTournamentPreset,
+  deleteTournamentPreset,
+  TournamentPreset
+} from '../utils/tournamentPresets';
+import {
+  exportTournamentPodiumCard,
+  exportMatchPosterCard,
+  exportTournamentCsv
+} from '../utils/socialCardExport';
+import { isPlayerPrestige } from '../utils/handicap';
 import { PlayerStatsModal } from './PlayerStatsDashboard';
 import { APP_VERSION } from '../version';
 import { useNeonFx } from '../utils/neonFx';
@@ -162,9 +177,13 @@ const QualifiersCountSelector: React.FC<QualifiersCountSelectorProps> = ({
             {participantsCount >= 3 ? (
               <span>
                 💡 <strong>Règle d'élimination :</strong> Sur {participantsCount} joueurs inscrits, il doit y avoir au moins 1 éliminé (maximum {maxAllowed} qualifiés).
-                {nbPoules > 1 && clampedValue >= nbPoules && (
-                  <> (~{Math.ceil(clampedValue / nbPoules)} par poule).</>
-                )}
+                {nbPoules > 1 && clampedValue >= nbPoules && (() => {
+                  const direct = Math.floor(clampedValue / nbPoules);
+                  const wildcards = clampedValue - direct * nbPoules;
+                  return (
+                    <> ({direct} direct{direct > 1 ? 's' : ''}/poule{wildcards > 0 ? ` + ${wildcards} meilleur${wildcards > 1 ? 's' : ''} ${direct + 1}e` : ''}).</>
+                  );
+                })()}
                 {clampedValue % 2 !== 0 && ' Les Blancs éventuels seront automatiquement attribués aux premiers du classement.'}
               </span>
             ) : (
@@ -225,7 +244,9 @@ const AdminView: React.FC = () => {
     endTournament, finishMatch, freeTable, updateMatchScore,
     launchMatchOnTable, updateFinishedMatchScore, startTournamentMatch,
     launchFinalStage, reseedFinalStage, setTableLiveStream, setMatchLiveStream,
-    updateTournamentSettings, recomputePlayerStats
+    updateTournamentSettings, recomputePlayerStats,
+    updateTournamentTables, forfeitMatch, canUndoLastFinish, undoLastFinishedMatch,
+    exportClubBackup, importClubBackup
   } = useStore();
   const [theme, , toggleTheme] = useTheme();
 
@@ -259,11 +280,33 @@ const AdminView: React.FC = () => {
   const [dismissedQualifAlertTourId, setDismissedQualifAlertTourId] = useState<string | null>(null);
   const [playerSearchQuery, setPlayerSearchQuery] = useState('');
   const [voiceEnabled, setVoiceEnabled] = useState<boolean>(() => isVoiceAnnouncerEnabled());
+  const [voiceTarget, setVoiceTargetState] = useState<VoiceTarget>(() => getVoiceTarget());
   const [showPrefsMenu, setShowPrefsMenu] = useState(false);
   const [neonEnabled, toggleNeonFx] = useNeonFx();
   const [expandedQueueMatchId, setExpandedQueueMatchId] = useState<string | null>(null);
   const [openBillardMenuId, setOpenBillardMenuId] = useState<string | null>(null);
+  const [showLiveTablesEditor, setShowLiveTablesEditor] = useState(false);
+  const [forfeitModalMatch, setForfeitModalMatch] = useState<any | null>(null);
+  const [showConfirmFinalStageModal, setShowConfirmFinalStageModal] = useState(false);
+  const [confirmFinalIncludeThirdPlace, setConfirmFinalIncludeThirdPlace] = useState(true);
+  const [adminToast, setAdminToast] = useState<{ text: string; tone?: 'success' | 'warn' | 'error' } | null>(null);
+  const backupImportRef = React.useRef<HTMLInputElement | null>(null);
+  const [tourneyPresets, setTourneyPresets] = useState<TournamentPreset[]>(() => loadTournamentPresets(currentClub.id));
   const [selectedVoiceURI, setSelectedVoiceURIState] = useState<string | null>(() => getSelectedVoiceURI());
+
+  const showAdminToast = (text: string, tone: 'success' | 'warn' | 'error' = 'success') => {
+    setAdminToast({ text, tone });
+  };
+
+  useEffect(() => {
+    if (!adminToast) return;
+    const t = setTimeout(() => setAdminToast(null), 4000);
+    return () => clearTimeout(t);
+  }, [adminToast]);
+
+  useEffect(() => {
+    setTourneyPresets(loadTournamentPresets(currentClub.id));
+  }, [currentClub.id]);
   const [availableFrenchVoices, setAvailableFrenchVoices] = useState<FrenchVoiceOption[]>(() => listAvailableFrenchVoices());
   const matchStatusAtOpenRef = React.useRef<string | null>(null);
 
@@ -500,6 +543,126 @@ const AdminView: React.FC = () => {
     setCustomPoolsDistribution(nextDist);
   };
 
+  const snakeSeedPoolsDistribution = () => {
+    if (qualifNbPoules <= 1 || selectedPlayers.length === 0) return;
+    const poolLetters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+    const currentPoolNames = Array.from({ length: qualifNbPoules }).map((_, i) => `Poule ${poolLetters[i] || (i + 1)}`);
+    const nextDist: Record<string, string[]> = {};
+    currentPoolNames.forEach(pName => { nextDist[pName] = []; });
+
+    // Mélange Fisher-Yates préalable pour briser les égalités de force aléatoirement
+    const poolBase = [...selectedPlayers];
+    for (let i = poolBase.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [poolBase[i], poolBase[j]] = [poolBase[j], poolBase[i]];
+    }
+
+    // Tri par chapeau de niveau : Prestige d'abord (par taux de victoire / victoires), puis Amateurs
+    const seeded = poolBase.sort((idA, idB) => {
+      const a = players[idA];
+      const b = players[idB];
+      const aPre = isPlayerPrestige(a?.level) ? 1 : 0;
+      const bPre = isPlayerPrestige(b?.level) ? 1 : 0;
+      if (bPre !== aPre) return bPre - aPre;
+      const wrA = a?.stats?.winRate ?? 0;
+      const wrB = b?.stats?.winRate ?? 0;
+      if (wrB !== wrA) return wrB - wrA;
+      return (b?.stats?.wins ?? 0) - (a?.stats?.wins ?? 0);
+    });
+
+    // Distribution en serpentin (Snake Seeding : 0,1,2,2,1,0,0,1,2...)
+    seeded.forEach((pId, idx) => {
+      const row = Math.floor(idx / qualifNbPoules);
+      const col = idx % qualifNbPoules;
+      const poolIdx = row % 2 === 0 ? col : (qualifNbPoules - 1 - col);
+      nextDist[currentPoolNames[poolIdx]].push(pId);
+    });
+
+    setCustomPoolsDistribution(nextDist);
+    showAdminToast('Tirage équilibré (Snake Seeding) appliqué sur les poules !');
+  };
+
+  const applyTournamentPreset = (preset: TournamentPreset) => {
+    const s = preset.settings || {};
+    setNewTourFormat(preset.format);
+    if (s.qualifNbPoules !== undefined) setQualifNbPoules(s.qualifNbPoules);
+    if (s.qualifNbQualifiers !== undefined) setQualifNbQualifiers(s.qualifNbQualifiers);
+    if (s.qualifIsWinningSets !== undefined) setQualifIsWinningSets(s.qualifIsWinningSets);
+    if (s.qualifNbSetsAmateur !== undefined) setQualifNbSetsAmateur(s.qualifNbSetsAmateur);
+    if (s.qualifNbSetsPrestige !== undefined) setQualifNbSetsPrestige(s.qualifNbSetsPrestige);
+    if (s.qualifNbSetsMixed !== undefined) setQualifNbSetsMixed(s.qualifNbSetsMixed);
+    if (s.qualifHandicapAmateurSets !== undefined) setQualifHandicapAmateurSets(s.qualifHandicapAmateurSets);
+    if (s.qualifMatchDurationMinutes !== undefined) setQualifMatchDurationMinutes(s.qualifMatchDurationMinutes);
+    if (s.finalIsWinningSets !== undefined) setFinalIsWinningSets(s.finalIsWinningSets);
+    if (s.finalNbSetsAmateur !== undefined) setFinalNbSetsAmateur(s.finalNbSetsAmateur);
+    if (s.finalNbSetsPrestige !== undefined) setFinalNbSetsPrestige(s.finalNbSetsPrestige);
+    if (s.finalNbSetsMixed !== undefined) setFinalNbSetsMixed(s.finalNbSetsMixed);
+    if (s.finalHandicapAmateurSets !== undefined) setFinalHandicapAmateurSets(s.finalHandicapAmateurSets);
+    if (s.finalMatchDurationMinutes !== undefined) setFinalMatchDurationMinutes(s.finalMatchDurationMinutes);
+    if (s.seedByMerit !== undefined) setSeedByMerit(s.seedByMerit);
+    if (s.hasThirdPlaceMatch !== undefined) setHasThirdPlaceMatch(s.hasThirdPlaceMatch);
+    if (s.grandFinalCustom !== undefined) setGrandFinalCustom(s.grandFinalCustom);
+    if (s.grandFinalIsWinningSets !== undefined) setGrandFinalIsWinningSets(s.grandFinalIsWinningSets);
+    if (s.grandFinalNbSetsAmateur !== undefined) setGrandFinalNbSetsAmateur(s.grandFinalNbSetsAmateur);
+    if (s.grandFinalNbSetsPrestige !== undefined) setGrandFinalNbSetsPrestige(s.grandFinalNbSetsPrestige);
+    if (s.grandFinalNbSetsMixed !== undefined) setGrandFinalNbSetsMixed(s.grandFinalNbSetsMixed);
+    if (s.grandFinalHandicapAmateurSets !== undefined) setGrandFinalHandicapAmateurSets(s.grandFinalHandicapAmateurSets);
+    if (s.thirdPlaceCustom !== undefined) setThirdPlaceCustom(s.thirdPlaceCustom);
+    if (s.thirdPlaceIsWinningSets !== undefined) setThirdPlaceIsWinningSets(s.thirdPlaceIsWinningSets);
+    if (s.thirdPlaceNbSetsAmateur !== undefined) setThirdPlaceNbSetsAmateur(s.thirdPlaceNbSetsAmateur);
+    if (s.thirdPlaceNbSetsPrestige !== undefined) setThirdPlaceNbSetsPrestige(s.thirdPlaceNbSetsPrestige);
+    if (s.thirdPlaceNbSetsMixed !== undefined) setThirdPlaceNbSetsMixed(s.thirdPlaceNbSetsMixed);
+    if (s.thirdPlaceHandicapAmateurSets !== undefined) setThirdPlaceHandicapAmateurSets(s.thirdPlaceHandicapAmateurSets);
+    showAdminToast(`Modèle « ${preset.name} » chargé.`);
+  };
+
+  const handleSaveCurrentPreset = () => {
+    const rawName = prompt('Nom du modèle de tournoi à sauvegarder :', newTourName.trim() || 'Mon Modèle Club');
+    if (!rawName || !rawName.trim()) return;
+    const summaryParts = [
+      newTourFormat === 'direct_ko' ? 'Direct KO' : (newTourFormat === 'double_ko_bracket' ? 'Double KO' : `${qualifNbPoules} poule${qualifNbPoules > 1 ? 's' : ''}`),
+      `${finalNbSetsMixed}m`,
+      finalHandicapAmateurSets > 0 ? `H+${finalHandicapAmateurSets}` : 'Sans H'
+    ];
+    const next = saveTournamentPreset(currentClub.id, {
+      name: rawName.trim(),
+      description: summaryParts.join(' • '),
+      format: newTourFormat,
+      settings: {
+        qualifNbPoules,
+        qualifNbQualifiers,
+        qualifIsWinningSets,
+        qualifNbSetsAmateur,
+        qualifNbSetsPrestige,
+        qualifNbSetsMixed,
+        qualifHandicapAmateurSets,
+        qualifMatchDurationMinutes,
+        finalIsWinningSets,
+        finalNbSetsAmateur,
+        finalNbSetsPrestige,
+        finalNbSetsMixed,
+        finalHandicapAmateurSets,
+        finalMatchDurationMinutes,
+        seedByMerit,
+        hasThirdPlaceMatch,
+        grandFinalCustom,
+        grandFinalIsWinningSets,
+        grandFinalNbSetsAmateur,
+        grandFinalNbSetsPrestige,
+        grandFinalNbSetsMixed,
+        grandFinalHandicapAmateurSets,
+        thirdPlaceCustom,
+        thirdPlaceIsWinningSets,
+        thirdPlaceNbSetsAmateur,
+        thirdPlaceNbSetsPrestige,
+        thirdPlaceNbSetsMixed,
+        thirdPlaceHandicapAmateurSets
+      }
+    });
+    setTourneyPresets(next);
+    showAdminToast(`Modèle « ${rawName.trim()} » sauvegardé pour ${currentClub.name}.`);
+  };
+
   React.useEffect(() => {
     if (qualifHandicapAmateurSets > maxAllowedQualifHandicap) {
       setQualifHandicapAmateurSets(maxAllowedQualifHandicap);
@@ -729,8 +892,152 @@ const AdminView: React.FC = () => {
           stakeLabel: stakeInfo.label
         };
       });
-    processAutoVoiceAnnouncements(readyList);
+    processAutoVoiceAnnouncements(readyList, false, 'admin');
   }, [matchesToPlay, activeTournament, tables, players, scheduleContext]);
+
+  // ETA : estimation du temps restant et de l'heure de fin du tournoi
+  const tourneyEtaInfo = React.useMemo(() => {
+    if (!activeTournament) return null;
+    const remainingCurrent = allTourMatches.filter(m => !isRealFinishedMatch(m, players)).length;
+    const estFinalMatches = (!isFinalStageActive && activeTournament.format !== 'direct_ko' && activeTournament.format !== 'double_ko_bracket')
+      ? Math.max(1, qualifStatus.numQualifiers - 1 + ((activeTournament.settings?.hasThirdPlaceMatch ?? true) && qualifStatus.numQualifiers >= 4 ? 1 : 0))
+      : 0;
+    const totalRemaining = remainingCurrent + estFinalMatches;
+    if (totalRemaining <= 0) return null;
+
+    const durationsMin = finishedTourMatches
+      .map(m => (m.endTime && m.startTime && m.endTime > m.startTime) ? (m.endTime - m.startTime) / 60000 : 0)
+      .filter(mins => mins >= 2 && mins <= 120);
+    const avgMin = durationsMin.length >= 2
+      ? durationsMin.reduce((acc, v) => acc + v, 0) / durationsMin.length
+      : 15;
+    const activeTablesCount = Math.max(1, tournamentTablesOrdered.length);
+    const estMinutes = Math.max(1, Math.ceil((totalRemaining * avgMin) / activeTablesCount));
+    const etaDate = new Date(Date.now() + estMinutes * 60000);
+    const etaTimeStr = etaDate.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+    return { totalRemaining, estMinutes, etaTimeStr, avgMin: Math.round(avgMin) };
+  }, [activeTournament, allTourMatches, finishedTourMatches, players, tournamentTablesOrdered.length, isFinalStageActive, qualifStatus.numQualifiers]);
+
+  const openConfirmFinalStageModal = () => {
+    if (!activeTournament) return;
+    setConfirmFinalIncludeThirdPlace(Boolean(activeTournament.settings?.hasThirdPlaceMatch ?? true));
+    setShowConfirmFinalStageModal(true);
+  };
+
+  const handleExportPodiumCard = async () => {
+    if (!activeTournament) return;
+    const tourFinalMatches = allTourMatches.filter(isFinalStageMatch);
+    const grandFinal = tourFinalMatches.find(m => (m.bracketType === 'grand_final' || m.stage === 'final' || m.id.includes('_final_')) && !m.id.includes('_third_place_'));
+    const thirdPlace = tourFinalMatches.find(m => (m.stage === 'third_place' || m.id.includes('_third_place_')) && m.bracketType !== 'loser');
+
+    let p1Id = grandFinal?.status === 'finished' ? grandFinal.winnerId : undefined;
+    let p2Id = grandFinal?.status === 'finished' && p1Id
+      ? (p1Id === grandFinal.player1Id ? grandFinal.player2Id : grandFinal.player1Id)
+      : undefined;
+    let p3Id = thirdPlace?.status === 'finished' ? thirdPlace.winnerId : undefined;
+
+    if (!p1Id && qualifStatus.ranking.length > 0) p1Id = qualifStatus.ranking[0]?.id;
+    if (!p2Id && qualifStatus.ranking.length > 1) p2Id = qualifStatus.ranking[1]?.id;
+    if (!p3Id && qualifStatus.ranking.length > 2) p3Id = qualifStatus.ranking[2]?.id;
+
+    if (!p1Id || !players[p1Id]) {
+      showAdminToast('Aucun classement disponible pour générer le podium.', 'warn');
+      return;
+    }
+
+    const toCardPlayer = (id?: string) => {
+      if (!id || !players[id]) return null;
+      const p = players[id];
+      return { name: p.name, avatarUrl: getPlayerAvatar(p), level: p.level };
+    };
+
+    try {
+      const mode = await exportTournamentPodiumCard({
+        clubName: currentClub.name,
+        clubLogoUrl: getClubLogoUrl(currentClub.logoUrl),
+        tournamentName: activeTournament.name,
+        participantsCount: activeTournament.participants.length,
+        matchesCount: finishedTourMatches.length,
+        champion: toCardPlayer(p1Id)!,
+        runnerUp: toCardPlayer(p2Id),
+        thirdPlace: toCardPlayer(p3Id)
+      });
+      showAdminToast(mode === 'shared' ? 'Carte Podium partagée !' : 'Carte Podium PNG téléchargée (1080×1080) !');
+    } catch {
+      showAdminToast('Erreur lors de la génération de la carte Podium.', 'error');
+    }
+  };
+
+  const handleExportMatchPoster = async (match: any, tableName?: string) => {
+    const p1 = players[match.player1Id];
+    const p2 = players[match.player2Id];
+    if (!p1 || !p2) return;
+    const rules = getMatchScoringRules(match, activeTournament, players);
+    const stageLabel = match.stage && match.stage !== 'qualif'
+      ? getStageBadgeText(match.stage)
+      : (match.poolName ? `${match.poolName} • Qualifications` : 'Match Officiel');
+    try {
+      const mode = await exportMatchPosterCard({
+        clubName: currentClub.name,
+        clubLogoUrl: getClubLogoUrl(currentClub.logoUrl),
+        tournamentName: activeTournament?.name,
+        stageLabel,
+        player1: { name: p1.name, avatarUrl: getPlayerAvatar(p1), level: p1.level },
+        player2: { name: p2.name, avatarUrl: getPlayerAvatar(p2), level: p2.level },
+        score1: match.score1,
+        score2: match.score2,
+        showScore: match.status !== 'pending',
+        tableName,
+        formatLabel: rules.formatLabel
+      });
+      showAdminToast(mode === 'shared' ? 'Affiche Match partagée !' : 'Affiche Match PNG téléchargée (1080×1080) !');
+    } catch {
+      showAdminToast("Erreur lors de la génération de l'affiche.", 'error');
+    }
+  };
+
+  const handleExportCsv = () => {
+    if (!activeTournament) return;
+    exportTournamentCsv({
+      tournament: activeTournament,
+      matches,
+      players,
+      clubName: currentClub.name
+    });
+    showAdminToast('Export CSV téléchargé (compatible Excel).');
+  };
+
+  const handleExportClubBackup = () => {
+    const json = exportClubBackup();
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const dateTag = new Date().toISOString().slice(0, 10);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `monclubbillard-${currentClub.id}-${dateTag}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    showAdminToast(`Sauvegarde JSON de ${currentClub.name} téléchargée !`);
+  };
+
+  const handleImportClubBackup = (file: File) => {
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const content = String(ev.target?.result || '');
+      if (!content.trim()) {
+        showAdminToast('Fichier JSON vide.', 'error');
+        return;
+      }
+      if (!window.confirm(`Restaurer cette sauvegarde JSON pour "${currentClub.name}" ? Les données actuelles du club seront remplacées.`)) {
+        return;
+      }
+      const res = importClubBackup(content);
+      showAdminToast(res.message, res.ok ? 'success' : 'error');
+    };
+    reader.readAsText(file);
+  };
 
   // Helper to check if any player in a match is already busy on an assigned table (only if ACTUALLY playing)
   const getBusyPlayerInfo = (m: any) => {
@@ -1086,6 +1393,45 @@ const AdminView: React.FC = () => {
                     <Volume2 size={13} /> Tester la voix
                   </button>
 
+                  {/* Routage audio pour éviter l'écho PC bar + écran TV */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', marginTop: '0.2rem' }}>
+                    <span style={{ fontSize: '0.7rem', color: theme === 'light' ? '#475569' : '#94A3B8', fontWeight: 700 }}>
+                      Diffusion audio (évite le double écho TV + PC) :
+                    </span>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.3rem' }}>
+                      {([
+                        { id: 'all', label: 'Tous' },
+                        { id: 'kiosk_only', label: 'TV seule' },
+                        { id: 'admin_only', label: 'Admin seul' }
+                      ] as const).map(opt => {
+                        const active = voiceTarget === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              setVoiceTarget(opt.id);
+                              setVoiceTargetState(opt.id);
+                              showAdminToast(`Audio configuré : ${opt.label}`);
+                            }}
+                            style={{
+                              padding: '0.32rem 0.35rem',
+                              borderRadius: '7px',
+                              fontSize: '0.7rem',
+                              fontWeight: 800,
+                              cursor: 'pointer',
+                              border: active ? '1px solid var(--accent-primary)' : (theme === 'light' ? '1px solid #CBD5E1' : '1px solid rgba(255,255,255,0.18)'),
+                              background: active ? 'rgba(0, 255, 170, 0.2)' : (theme === 'light' ? '#F8FAFC' : 'rgba(255,255,255,0.05)'),
+                              color: active ? (theme === 'light' ? '#047857' : 'var(--accent-primary)') : (theme === 'light' ? '#334155' : '#E2E8F0')
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   {!availableFrenchVoices.some(v => v.isNatural) && (
                     <div style={{
                       fontSize: '0.68rem',
@@ -1360,6 +1706,24 @@ const AdminView: React.FC = () => {
                       >
                         {hasSureQualifiers ? <Trophy size={18} /> : <Lock size={18} />}
                         Tableau Phases Finales
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-outline"
+                        style={{ padding: '0.7rem 1rem', display: 'flex', alignItems: 'center', gap: '0.45rem', color: '#FDE68A', borderColor: 'rgba(251, 191, 36, 0.45)' }}
+                        onClick={handleExportPodiumCard}
+                        title="Générer et télécharger la Carte Podium HD (1080×1080 PNG) pour Facebook / WhatsApp"
+                      >
+                        <ImageIcon size={16} /> Podium PNG
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-outline"
+                        style={{ padding: '0.7rem 1rem', display: 'flex', alignItems: 'center', gap: '0.45rem', color: '#A7F3D0', borderColor: 'rgba(52, 211, 153, 0.45)' }}
+                        onClick={handleExportCsv}
+                        title="Télécharger le classement et les matchs du tournoi en CSV (Excel)"
+                      >
+                        <FileSpreadsheet size={16} /> Export CSV
                       </button>
                       <button
                         className="btn btn-outline"
@@ -1699,6 +2063,74 @@ const AdminView: React.FC = () => {
                   </div>
                 </div>
 
+                {/* Modèles de tournois (Presets club) */}
+                <div className="glass-card" style={{
+                  padding: '0.9rem 1.2rem',
+                  borderRadius: '14px',
+                  border: '1px solid rgba(52, 211, 153, 0.35)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '0.75rem'
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: '0.82rem', fontWeight: 800, color: '#FDE68A', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                      <Bookmark size={15} /> Modèles rapides :
+                    </span>
+                    {tourneyPresets.map(preset => (
+                      <div key={preset.id} style={{ display: 'inline-flex', alignItems: 'center', background: 'rgba(6, 78, 59, 0.55)', border: '1px solid rgba(52, 211, 153, 0.4)', borderRadius: '9px', overflow: 'hidden' }}>
+                        <button
+                          type="button"
+                          onClick={() => applyTournamentPreset(preset)}
+                          title={preset.description || `Charger le modèle ${preset.name}`}
+                          style={{
+                            background: 'transparent',
+                            border: 'none',
+                            color: '#ECFDF5',
+                            padding: '0.36rem 0.7rem',
+                            fontSize: '0.78rem',
+                            fontWeight: 700,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          ⚡ {preset.name}
+                        </button>
+                        {!preset.isDefault && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTourneyPresets(deleteTournamentPreset(currentClub.id, preset.id));
+                              showAdminToast(`Modèle « ${preset.name} » supprimé.`, 'warn');
+                            }}
+                            title="Supprimer ce modèle"
+                            style={{
+                              background: 'rgba(0,0,0,0.25)',
+                              border: 'none',
+                              borderLeft: '1px solid rgba(255,255,255,0.12)',
+                              color: '#fca5a5',
+                              padding: '0.36rem 0.45rem',
+                              cursor: 'pointer',
+                              display: 'inline-flex',
+                              alignItems: 'center'
+                            }}
+                          >
+                            <X size={12} />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-outline"
+                    onClick={handleSaveCurrentPreset}
+                    style={{ fontSize: '0.76rem', padding: '0.38rem 0.75rem', fontWeight: 700, color: '#FDE68A', borderColor: 'rgba(251, 191, 36, 0.45)' }}
+                  >
+                    + Sauvegarder ce modèle
+                  </button>
+                </div>
+
                 <div style={{
                   display: 'grid',
                   gridTemplateColumns: isNarrowScreen ? '1fr' : 'minmax(0, 1.25fr) minmax(0, 1fr)',
@@ -2000,9 +2432,13 @@ const AdminView: React.FC = () => {
                                     </span>
                                     <span style={{ color: 'var(--text-muted)', fontSize: '0.76rem' }}>
                                       Chaque joueur affronte uniquement les adversaires de sa propre poule.
-                                      {qualifNbQualifiers >= qualifNbPoules && (
-                                        <> Les <strong>{Math.ceil(qualifNbQualifiers / qualifNbPoules)} premiers</strong> de chaque poule seront qualifiés et croisés dans le tableau final éliminatoire.</>
-                                      )}
+                                      {qualifNbQualifiers >= qualifNbPoules && (() => {
+                                        const direct = Math.floor(qualifNbQualifiers / qualifNbPoules);
+                                        const wildcards = qualifNbQualifiers - direct * qualifNbPoules;
+                                        return (
+                                          <> Les <strong>{direct} premier{direct > 1 ? 's' : ''}</strong> de chaque poule{wildcards > 0 ? <> + les <strong>{wildcards} meilleur{wildcards > 1 ? 's' : ''} {direct + 1}ème{wildcards > 1 ? 's' : ''}</strong></> : ''} seront qualifiés et croisés dans le tableau final éliminatoire.</>
+                                        );
+                                      })()}
                                     </span>
                                   </div>
                                 )}
@@ -2018,15 +2454,26 @@ const AdminView: React.FC = () => {
                                         (cliquez sur les lettres pour changer de poule)
                                       </span>
                                     </div>
-                                    <button
-                                      type="button"
-                                      onClick={shufflePoolsDistribution}
-                                      className="btn btn-outline"
-                                      style={{ fontSize: '0.74rem', padding: '3px 8px', display: 'flex', alignItems: 'center', gap: '5px' }}
-                                      title="Mélanger aléatoirement les joueurs dans les poules"
-                                    >
-                                      <Shuffle size={13} /> Tirage au sort
-                                    </button>
+                                    <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                                      <button
+                                        type="button"
+                                        onClick={snakeSeedPoolsDistribution}
+                                        className="btn btn-outline"
+                                        style={{ fontSize: '0.74rem', padding: '3px 9px', display: 'flex', alignItems: 'center', gap: '5px', color: '#FDE68A', borderColor: 'rgba(251, 191, 36, 0.5)', background: 'rgba(120, 53, 15, 0.35)' }}
+                                        title="Répartit équilibrément les Prestige puis Amateurs en serpentin (1-2-3-3-2-1)"
+                                      >
+                                        🐍 Tirage équilibré (Snake)
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={shufflePoolsDistribution}
+                                        className="btn btn-outline"
+                                        style={{ fontSize: '0.74rem', padding: '3px 8px', display: 'flex', alignItems: 'center', gap: '5px' }}
+                                        title="Mélanger aléatoirement les joueurs dans les poules"
+                                      >
+                                        <Shuffle size={13} /> Tirage au sort
+                                      </button>
+                                    </div>
                                   </div>
 
                                   <div style={{
@@ -3461,10 +3908,7 @@ const AdminView: React.FC = () => {
                     <button
                       className="btn btn-neon"
                       style={{ padding: '0.65rem 1.3rem', fontSize: '0.9rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#041210' }}
-                      onClick={() => {
-                        launchFinalStage(activeTournament.id);
-                        setDashboardSubTab('bracket');
-                      }}
+                      onClick={() => openConfirmFinalStageModal()}
                     >
                       <Sparkles size={16} /> Passer à la Phase Finale ➔
                     </button>
@@ -3656,7 +4100,7 @@ const AdminView: React.FC = () => {
                                         onClick={(e) => e.stopPropagation()}
                                         style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', paddingTop: '0.4rem', marginTop: '0.2rem', borderTop: '1px solid var(--border-color)' }}
                                       >
-                                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.35rem' }}>
+                                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: '0.35rem' }}>
                                           <button
                                             type="button"
                                             className="btn btn-outline"
@@ -3677,7 +4121,8 @@ const AdminView: React.FC = () => {
                                             onClick={() => announceWaitingMatchPrep({
                                               player1Name: players[match.player1Id]?.name || 'Joueur 1',
                                               player2Name: players[match.player2Id]?.name || 'Joueur 2',
-                                              rankIndex: idx + 1
+                                              rankIndex: idx + 1,
+                                              source: 'admin'
                                             })}
                                             title="Pré-appeler ces deux joueurs au micro pour qu'ils se tiennent prêts"
                                           >
@@ -3704,6 +4149,27 @@ const AdminView: React.FC = () => {
                                             title="Marquer le score si ce match a été joué sans être lancé officiellement sur un billard"
                                           >
                                             <Edit2 size={11} /> Saisir score
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="btn btn-outline"
+                                            style={{
+                                              fontSize: '0.68rem',
+                                              padding: '4px 7px',
+                                              height: '26px',
+                                              borderRadius: '7px',
+                                              display: 'flex',
+                                              alignItems: 'center',
+                                              justifyContent: 'center',
+                                              gap: '3px',
+                                              color: '#FCA5A5',
+                                              borderColor: 'rgba(248, 113, 113, 0.5)',
+                                              background: 'rgba(127, 29, 29, 0.55)'
+                                            }}
+                                            onClick={() => setForfeitModalMatch(match)}
+                                            title="Déclarer un forfait (WO) pour ce match"
+                                          >
+                                            <Flag size={11} /> WO
                                           </button>
                                         </div>
 
@@ -3891,22 +4357,96 @@ const AdminView: React.FC = () => {
                             </span>
                           );
                         })()}
+                        {tourneyEtaInfo && (
+                          <span
+                            title={`Estimation basée sur ~${tourneyEtaInfo.avgMin} min/match × ${tourneyEtaInfo.totalRemaining} match(s) restant(s) sur ${Math.max(1, tournamentTablesOrdered.length)} billard(s)`}
+                            style={{ background: 'rgba(6, 78, 59, 0.82)', color: '#A7F3D0', padding: '2px 8px', borderRadius: '8px', fontWeight: 700, border: '1px solid rgba(52, 211, 153, 0.45)' }}
+                          >
+                            🏁 Fin estimée ~{tourneyEtaInfo.etaTimeStr} (~{tourneyEtaInfo.estMinutes}m)
+                          </span>
+                        )}
+                        {canUndoLastFinish && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const res = undoLastFinishedMatch();
+                              showAdminToast(res.message, res.ok ? 'success' : 'error');
+                            }}
+                            style={{
+                              background: 'rgba(120, 53, 15, 0.85)',
+                              color: '#FDE68A',
+                              padding: '2px 8px',
+                              borderRadius: '8px',
+                              fontWeight: 800,
+                              fontSize: '0.73rem',
+                              border: '1px solid rgba(251, 191, 36, 0.65)',
+                              cursor: 'pointer',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px'
+                            }}
+                            title="Annuler la dernière validation de match et restaurer le score précédent"
+                          >
+                            <Undo2 size={12} /> Annuler validation
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleExportPodiumCard}
+                          style={{
+                            background: 'rgba(251, 191, 36, 0.14)',
+                            color: '#FDE68A',
+                            padding: '2px 8px',
+                            borderRadius: '8px',
+                            fontWeight: 700,
+                            fontSize: '0.73rem',
+                            border: '1px solid rgba(251, 191, 36, 0.45)',
+                            cursor: 'pointer',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '4px'
+                          }}
+                          title="Télécharger la Carte Podium HD PNG (1080×1080)"
+                        >
+                          <ImageIcon size={12} /> Podium
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleExportCsv}
+                          style={{
+                            background: 'rgba(16, 185, 129, 0.14)',
+                            color: '#A7F3D0',
+                            padding: '2px 8px',
+                            borderRadius: '8px',
+                            fontWeight: 700,
+                            fontSize: '0.73rem',
+                            border: '1px solid rgba(52, 211, 153, 0.45)',
+                            cursor: 'pointer',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '4px'
+                          }}
+                          title="Exporter le classement et tous les matchs en CSV (Excel)"
+                        >
+                          <FileSpreadsheet size={12} /> CSV
+                        </button>
                       </div>
                     </div>
                     <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
                       {qualifStatus.isMultiPool && qualifStatus.rankingsByPool && qualifStatus.poolNames && qualifStatus.poolNames.length > 1 ? (
                         (activePoolRankingTab === 'all' ? qualifStatus.poolNames : [activePoolRankingTab]).map(pName => {
                           const poolRank = qualifStatus.rankingsByPool[pName] || [];
-                          const qualPerPool = Math.max(1, Math.round(qualifStatus.numQualifiers / qualifStatus.poolNames.length));
+                          const qualPerPool = qualifStatus.directQualPerPool ?? Math.floor(qualifStatus.numQualifiers / qualifStatus.poolNames.length);
+                          const wildcards = qualifStatus.wildcardsCount ?? Math.max(0, qualifStatus.numQualifiers - qualPerPool * qualifStatus.poolNames.length);
 
                           return (
                             <div key={pName} style={{ background: 'rgba(3, 18, 16, 0.42)', border: '1px solid var(--border-color)', borderRadius: '10px', padding: '0.8rem' }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.6rem' }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.6rem', flexWrap: 'wrap', gap: '0.4rem' }}>
                                 <span style={{ fontWeight: 800, fontSize: '0.95rem', color: '#FDE68A', display: 'flex', alignItems: 'center', gap: '6px' }}>
                                   🎱 {pName}
                                 </span>
                                 <span style={{ fontSize: '0.72rem', background: 'rgba(6, 78, 59, 0.9)', color: '#A7F3D0', padding: '2px 7px', borderRadius: '8px', fontWeight: 700, border: '1px solid rgba(52, 211, 153, 0.5)' }}>
-                                  Top {qualPerPool} qualifié{qualPerPool > 1 ? 's' : ''}
+                                  Top {qualPerPool} direct{qualPerPool > 1 ? 's' : ''}{wildcards > 0 ? ` (+ ${wildcards} meill. ${qualPerPool + 1}e)` : ''}
                                 </span>
                               </div>
                               <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.88rem' }}>
@@ -4322,9 +4862,23 @@ const AdminView: React.FC = () => {
                         <h2 style={{ fontSize: '1.1rem', color: '#fff', margin: 0, display: 'flex', alignItems: 'center', gap: '0.45rem', fontWeight: 800 }}>
                           <MonitorPlay size={18} style={{ color: '#FDE68A' }} /> Billards Live
                         </h2>
-                        <span style={{ fontSize: '0.74rem', background: 'rgba(3, 18, 16, 0.65)', color: '#FFFFFF', padding: '2px 8px', borderRadius: '8px', fontWeight: 700, border: '1px solid rgba(255,255,255,0.22)' }}>
-                          {tournamentTablesOrdered.length}
-                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowLiveTablesEditor(v => !v)}
+                          title="Ajouter ou retirer des billards en direct pendant le tournoi"
+                          style={{
+                            fontSize: '0.74rem',
+                            background: showLiveTablesEditor ? 'rgba(0, 255, 170, 0.22)' : 'rgba(3, 18, 16, 0.65)',
+                            color: showLiveTablesEditor ? 'var(--accent-primary)' : '#FFFFFF',
+                            padding: '2px 9px',
+                            borderRadius: '8px',
+                            fontWeight: 800,
+                            border: showLiveTablesEditor ? '1px solid var(--accent-primary)' : '1px solid rgba(255,255,255,0.28)',
+                            cursor: 'pointer'
+                          }}
+                        >
+                          🎱 {tournamentTablesOrdered.length}/{Object.keys(tables).length} ✎
+                        </button>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
                         {matchesToPlay.some(m => m.status === 'pending') && (
@@ -4386,6 +4940,81 @@ const AdminView: React.FC = () => {
                         </a>
                       </div>
                     </div>
+
+                    {/* Panneau compact d'ajout/retrait de billards en direct */}
+                    {showLiveTablesEditor && activeTournament && (
+                      <div style={{
+                        marginBottom: '0.75rem',
+                        padding: '0.7rem 0.85rem',
+                        borderRadius: '12px',
+                        background: 'rgba(3, 18, 16, 0.82)',
+                        border: '1px solid rgba(52, 211, 153, 0.45)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '0.5rem',
+                        flexShrink: 0
+                      }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <span style={{ fontSize: '0.76rem', fontWeight: 800, color: '#A7F3D0' }}>
+                            Billards actifs pour ce tournoi (cliquez pour ajouter / retirer)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setShowLiveTablesEditor(false)}
+                            style={{ background: 'transparent', border: 'none', color: '#CCFBF1', cursor: 'pointer', padding: 0 }}
+                          >
+                            <X size={14} />
+                          </button>
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                          {Object.values(tables)
+                            .sort((a, b) => a.number - b.number)
+                            .map(t => {
+                              const currentIds = activeTournament.settings?.tableIds?.length
+                                ? activeTournament.settings.tableIds
+                                : Object.keys(tables);
+                              const isAllocated = currentIds.includes(t.id);
+                              const hasPlaying = Boolean(t.currentMatchId && matches[t.currentMatchId]?.status === 'playing');
+                              return (
+                                <button
+                                  key={t.id}
+                                  type="button"
+                                  onClick={() => {
+                                    if (isAllocated) {
+                                      if (currentIds.length <= 1) {
+                                        showAdminToast('Impossible de retirer le dernier billard du tournoi.', 'warn');
+                                        return;
+                                      }
+                                      if (hasPlaying && !window.confirm(`Un match est en cours sur ${t.name || `Billard ${t.number}`}. Retirer quand même ce billard du tournoi ?`)) {
+                                        return;
+                                      }
+                                      const nextIds = currentIds.filter(id => id !== t.id);
+                                      updateTournamentTables(activeTournament.id, nextIds);
+                                      showAdminToast(`${t.name || `Billard ${t.number}`} retiré du tournoi.`);
+                                    } else {
+                                      const nextIds = [...currentIds, t.id];
+                                      updateTournamentTables(activeTournament.id, nextIds);
+                                      showAdminToast(`${t.name || `Billard ${t.number}`} ajouté au tournoi !`);
+                                    }
+                                  }}
+                                  style={{
+                                    padding: '0.32rem 0.7rem',
+                                    borderRadius: '8px',
+                                    fontSize: '0.75rem',
+                                    fontWeight: 800,
+                                    cursor: 'pointer',
+                                    border: isAllocated ? '1px solid #34D399' : '1px solid rgba(255,255,255,0.2)',
+                                    background: isAllocated ? 'rgba(16, 185, 129, 0.25)' : 'rgba(255,255,255,0.05)',
+                                    color: isAllocated ? '#A7F3D0' : '#94A3B8'
+                                  }}
+                                >
+                                  {isAllocated ? '✓ ' : '+ '}{t.name || `Billard ${t.number}`}
+                                </button>
+                              );
+                            })}
+                        </div>
+                      </div>
+                    )}
 
                     <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '0.75rem', paddingRight: '0.25rem' }}>
                       {tournamentTablesOrdered.map(table => {
@@ -4644,6 +5273,28 @@ const AdminView: React.FC = () => {
                                       }}
                                     >
                                       <ArrowUpDown size={14} /> Repousser / Remplacer
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-outline"
+                                      style={{ width: '100%', justifyContent: 'flex-start', fontSize: '0.8rem', padding: '0.45rem 0.65rem', background: 'rgba(120, 53, 15, 0.45)', color: '#FDE68A', borderColor: 'rgba(251, 191, 36, 0.45)' }}
+                                      onClick={() => {
+                                        setOpenBillardMenuId(null);
+                                        handleExportMatchPoster(match, tableName);
+                                      }}
+                                    >
+                                      <ImageIcon size={14} /> Affiche Match PNG
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-outline"
+                                      style={{ width: '100%', justifyContent: 'flex-start', fontSize: '0.8rem', padding: '0.45rem 0.65rem', background: 'rgba(127, 29, 29, 0.5)', color: '#FCA5A5', borderColor: 'rgba(248, 113, 113, 0.45)' }}
+                                      onClick={() => {
+                                        setOpenBillardMenuId(null);
+                                        setForfeitModalMatch(match);
+                                      }}
+                                    >
+                                      <Flag size={14} /> Déclarer un Forfait (WO)
                                     </button>
                                   </div>
                                 )}
@@ -5321,6 +5972,55 @@ const AdminView: React.FC = () => {
                     <b style={{ color: '#fff' }}>Utiliser dans un autre club :</b><br />
                     Ouvrez simplement l'application sur le PC de l'autre club via le navigateur web, et créez ou sélectionnez son identifiant (ex: <code>?club=bc-blois</code>). Chaque club gère ses propres tables, joueurs et tournois !
                   </div>
+
+                  {/* Sauvegarde & Restauration JSON complète du club */}
+                  <div style={{
+                    background: 'rgba(251, 191, 36, 0.06)',
+                    border: '1px solid rgba(251, 191, 36, 0.3)',
+                    borderRadius: '12px',
+                    padding: '1rem',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.7rem'
+                  }}>
+                    <div>
+                      <div style={{ fontWeight: 800, fontSize: '0.92rem', color: '#FDE68A' }}>
+                        💾 Sauvegarde & Restauration JSON
+                      </div>
+                      <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: '2px' }}>
+                        Exportez toutes les données de <b>{currentClub.name}</b> (joueurs, billards, tournois, matchs) en un fichier JSON ou restaurez une archive.
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn btn-outline"
+                        onClick={handleExportClubBackup}
+                        style={{ flex: 1, justifyContent: 'center', fontSize: '0.82rem', fontWeight: 700, color: '#A7F3D0', borderColor: 'rgba(52, 211, 153, 0.5)' }}
+                      >
+                        <Download size={15} /> Sauvegarder JSON
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-outline"
+                        onClick={() => backupImportRef.current?.click()}
+                        style={{ flex: 1, justifyContent: 'center', fontSize: '0.82rem', fontWeight: 700, color: '#FDE68A', borderColor: 'rgba(251, 191, 36, 0.5)' }}
+                      >
+                        <Upload size={15} /> Restaurer JSON
+                      </button>
+                      <input
+                        ref={backupImportRef}
+                        type="file"
+                        accept="application/json,.json"
+                        style={{ display: 'none' }}
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) handleImportClubBackup(file);
+                          e.target.value = '';
+                        }}
+                      />
+                    </div>
+                  </div>
                 </div>
 
                 {/* FULL WIDTH: Billards du club (remplace l'ancien Plan de salle) */}
@@ -5940,6 +6640,28 @@ const AdminView: React.FC = () => {
                             {isMatchFinished ? 'Valider le score & Terminer le match' : 'Valider le score actuel & Terminer'}
                           </button>
 
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem' }}>
+                            <button
+                              type="button"
+                              className="btn btn-outline"
+                              style={{ width: '100%', justifyContent: 'center', color: '#FDE68A', borderColor: 'rgba(251, 191, 36, 0.4)', fontSize: '0.82rem' }}
+                              onClick={() => handleExportMatchPoster(match, table.name || `Billard ${table.number}`)}
+                            >
+                              <ImageIcon size={15} /> Affiche PNG
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-outline"
+                              style={{ width: '100%', justifyContent: 'center', color: '#FCA5A5', borderColor: 'rgba(248, 113, 113, 0.45)', fontSize: '0.82rem' }}
+                              onClick={() => {
+                                setSelectedTableForQR(null);
+                                setForfeitModalMatch(match);
+                              }}
+                            >
+                              <Flag size={15} /> Forfait (WO)
+                            </button>
+                          </div>
+
                           <button
                             className="btn btn-outline"
                             style={{ width: '100%', justifyContent: 'center', color: '#ff4466', borderColor: 'rgba(255, 68, 102, 0.4)', fontSize: '0.85rem' }}
@@ -6507,11 +7229,10 @@ const AdminView: React.FC = () => {
                 style={{ flex: 1.3, padding: '0.9rem', justifyContent: 'center', fontSize: '1rem', fontWeight: 800, color: '#000', display: 'flex', alignItems: 'center', gap: '0.5rem' }}
                 onClick={() => {
                   setDismissedQualifAlertTourId(activeTournament.id);
-                  launchFinalStage(activeTournament.id);
-                  setDashboardSubTab('bracket');
+                  openConfirmFinalStageModal();
                 }}
               >
-                <Sparkles size={18} /> Passer à la Phase Finale ➔
+                <Sparkles size={18} /> Vérifier & Passer à la Phase Finale ➔
               </button>
             </div>
           </div>
@@ -7411,6 +8132,206 @@ const AdminView: React.FC = () => {
           </div>
         );
       })()}
+
+      {/* ========================================================================= */}
+      {/* MODAL : FORFAIT / ABANDON (WO)                                            */}
+      {/* ========================================================================= */}
+      {forfeitModalMatch && (() => {
+        const fm = forfeitModalMatch;
+        const p1 = players[fm.player1Id];
+        const p2 = players[fm.player2Id];
+        const p1Name = p1?.name || 'Joueur 1';
+        const p2Name = p2?.name || 'Joueur 2';
+
+        return (
+          <div
+            style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.84)', backdropFilter: 'blur(6px)', zIndex: 10700, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1rem' }}
+            onClick={() => setForfeitModalMatch(null)}
+          >
+            <div
+              className="glass-card"
+              style={{ maxWidth: '460px', width: '100%', padding: '1.6rem', background: '#0b1222', border: '1.5px solid rgba(248, 113, 113, 0.5)', display: 'flex', flexDirection: 'column', gap: '1rem' }}
+              onClick={e => e.stopPropagation()}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <h3 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 900, color: '#FCA5A5', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <Flag size={18} /> Déclarer un Forfait (WO)
+                </h3>
+                <button type="button" onClick={() => setForfeitModalMatch(null)} style={{ background: 'transparent', border: 'none', color: 'var(--text-muted)', cursor: 'pointer' }}>
+                  <X size={18} />
+                </button>
+              </div>
+              <p style={{ margin: 0, fontSize: '0.84rem', color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                Sélectionnez le joueur absent ou qui abandonne. Son adversaire remportera automatiquement ce match par forfait (WO) et le billard sera libéré.
+              </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  style={{ width: '100%', justifyContent: 'space-between', padding: '0.8rem 1rem', borderColor: 'rgba(248, 113, 113, 0.45)', background: 'rgba(127, 29, 29, 0.35)', color: '#fff', fontWeight: 800 }}
+                  onClick={() => {
+                    if (!window.confirm(`Confirmer le forfait (WO) de "${p1Name}" ?\nVictoire accordée à "${p2Name}".`)) return;
+                    forfeitMatch(fm.id, fm.player1Id);
+                    setForfeitModalMatch(null);
+                    showAdminToast(`Forfait (WO) de ${p1Name} enregistré — Victoire ${p2Name}.`, 'warn');
+                  }}
+                >
+                  <span>🏳️ {p1Name} est forfait</span>
+                  <span style={{ fontSize: '0.74rem', color: '#6EE7B7' }}>Victoire {p2Name}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  style={{ width: '100%', justifyContent: 'space-between', padding: '0.8rem 1rem', borderColor: 'rgba(248, 113, 113, 0.45)', background: 'rgba(127, 29, 29, 0.35)', color: '#fff', fontWeight: 800 }}
+                  onClick={() => {
+                    if (!window.confirm(`Confirmer le forfait (WO) de "${p2Name}" ?\nVictoire accordée à "${p1Name}".`)) return;
+                    forfeitMatch(fm.id, fm.player2Id);
+                    setForfeitModalMatch(null);
+                    showAdminToast(`Forfait (WO) de ${p2Name} enregistré — Victoire ${p1Name}.`, 'warn');
+                  }}
+                >
+                  <span>🏳️ {p2Name} est forfait</span>
+                  <span style={{ fontSize: '0.74rem', color: '#6EE7B7' }}>Victoire {p1Name}</span>
+                </button>
+              </div>
+              <button type="button" className="btn btn-outline" style={{ width: '100%', justifyContent: 'center' }} onClick={() => setForfeitModalMatch(null)}>
+                Annuler
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ========================================================================= */}
+      {/* MODAL : CONFIRMATION SYSTÉMATIQUE LANCEMENT PHASE FINALE                  */}
+      {/* ========================================================================= */}
+      {showConfirmFinalStageModal && activeTournament && (() => {
+        const remainingQualifCount = Math.max(0, qualifStatus.totalQualifMatches - qualifStatus.finishedQualifMatches);
+        const qualifiedList = qualifStatus.ranking.slice(0, qualifStatus.numQualifiers);
+        return (
+          <div
+            style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.85)', backdropFilter: 'blur(8px)', zIndex: 10650, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1rem' }}
+            onClick={() => setShowConfirmFinalStageModal(false)}
+          >
+            <div
+              className="glass-card"
+              style={{ maxWidth: '580px', width: '100%', maxHeight: '90vh', overflowY: 'auto', padding: '1.8rem', background: '#070b1e', border: '1.5px solid var(--accent-primary)', display: 'flex', flexDirection: 'column', gap: '1.1rem' }}
+              onClick={e => e.stopPropagation()}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <h3 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 900, color: '#fff', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <Trophy size={20} color="var(--accent-primary)" /> Confirmer le lancement des Phases Finales
+                </h3>
+                <button type="button" onClick={() => setShowConfirmFinalStageModal(false)} style={{ background: 'transparent', border: 'none', color: 'var(--text-muted)', cursor: 'pointer' }}>
+                  <X size={18} />
+                </button>
+              </div>
+
+              {remainingQualifCount > 0 && (
+                <div style={{ background: 'rgba(245, 158, 11, 0.14)', border: '1px solid rgba(245, 158, 11, 0.5)', borderRadius: '10px', padding: '0.7rem 0.9rem', fontSize: '0.82rem', color: '#FDE68A' }}>
+                  ⚠️ <strong>{remainingQualifCount} match{remainingQualifCount > 1 ? 's' : ''} de poule</strong> ne sont pas encore terminés. Lancer maintenant figera les qualifiés ci-dessous et libérera les billards pour l'arbre final.
+                </div>
+              )}
+
+              <div style={{ background: 'rgba(0,0,0,0.4)', borderRadius: '10px', padding: '0.85rem 1rem', border: '1px solid var(--border-color)', display: 'flex', flexDirection: 'column', gap: '0.45rem', maxHeight: '220px', overflowY: 'auto' }}>
+                <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
+                  {qualifStatus.numQualifiers} Qualifiés officiels (ordre des têtes de série) :
+                </div>
+                {qualifiedList.map((p, idx) => (
+                  <div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.86rem' }}>
+                    <span style={{ fontWeight: 800, color: 'var(--accent-primary)' }}>
+                      #{idx + 1} {p.name}{p.poolName ? ` (${p.poolName})` : ''}
+                    </span>
+                    <span style={{ color: 'var(--text-muted)', fontSize: '0.76rem' }}>
+                      {p.pts} pts ({p.sf - p.sa >= 0 ? `+${p.sf - p.sa}` : p.sf - p.sa})
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {qualifStatus.numQualifiers >= 4 && (
+                <label style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', cursor: 'pointer', background: 'rgba(245, 158, 11, 0.1)', padding: '0.65rem 0.85rem', borderRadius: '10px', border: '1px solid rgba(245, 158, 11, 0.35)' }}>
+                  <input
+                    type="checkbox"
+                    checked={confirmFinalIncludeThirdPlace}
+                    onChange={e => setConfirmFinalIncludeThirdPlace(e.target.checked)}
+                    style={{ width: '17px', height: '17px', accentColor: '#f59e0b' }}
+                  />
+                  <span style={{ fontSize: '0.84rem', fontWeight: 700, color: '#FDE68A' }}>
+                    🥉 Inclure la Petite Finale (3ème place)
+                  </span>
+                </label>
+              )}
+
+              <div style={{ display: 'flex', gap: '0.7rem', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  onClick={() => {
+                    setShowConfirmFinalStageModal(false);
+                    setDashboardSubTab('bracket');
+                  }}
+                >
+                  Voir l'arbre projeté
+                </button>
+                <button type="button" className="btn btn-outline" onClick={() => setShowConfirmFinalStageModal(false)}>
+                  Annuler
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-neon"
+                  style={{ color: '#041210', fontWeight: 900 }}
+                  onClick={() => {
+                    launchFinalStage(activeTournament.id, confirmFinalIncludeThirdPlace);
+                    setShowConfirmFinalStageModal(false);
+                    setDashboardSubTab('bracket');
+                    showAdminToast('Phases finales lancées !');
+                  }}
+                >
+                  <Sparkles size={16} /> Confirmer & Lancer
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Toast non-bloquant Admin */}
+      {adminToast && (
+        <div
+          style={{
+            position: 'fixed',
+            bottom: '1.4rem',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 11500,
+            padding: '0.7rem 1.2rem',
+            borderRadius: '12px',
+            fontWeight: 800,
+            fontSize: '0.86rem',
+            boxShadow: '0 10px 30px rgba(0,0,0,0.55)',
+            background: adminToast.tone === 'error'
+              ? '#7f1d1d'
+              : adminToast.tone === 'warn'
+                ? '#78350f'
+                : '#064e3b',
+            color: '#fff',
+            border: `1.5px solid ${adminToast.tone === 'error' ? '#f87171' : adminToast.tone === 'warn' ? '#fbbf24' : '#34d399'}`,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '0.6rem'
+          }}
+        >
+          <span>{adminToast.text}</span>
+          <button
+            type="button"
+            onClick={() => setAdminToast(null)}
+            style={{ background: 'transparent', border: 'none', color: '#fff', cursor: 'pointer', padding: 0, display: 'inline-flex' }}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
     </div>
   );

@@ -35,6 +35,8 @@ export function getTournamentQualificationStatus(
       poolNames: [] as string[],
       isMultiPool: false,
       numQualifiers: 4,
+      directQualPerPool: 4,
+      wildcardsCount: 0,
       totalQualifMatches: 0,
       finishedQualifMatches: 0
     };
@@ -86,10 +88,11 @@ export function getTournamentQualificationStatus(
   }
 
   const rankingsByPool: Record<string, PlayerQualifStat[]> = {};
+  const effectivePoolCount = isMultiPool ? Math.max(1, poolNames.length) : 1;
+  const directQualPerPool = isMultiPool ? Math.floor(numQualifiers / effectivePoolCount) : numQualifiers;
+  const wildcardsCount = isMultiPool ? Math.max(0, numQualifiers - directQualPerPool * effectivePoolCount) : 0;
 
   if (isMultiPool) {
-    const qualPerPool = Math.max(1, Math.round(numQualifiers / nbPoules));
-
     poolNames.forEach(pName => {
       const poolPlayerIds = tournament.settings?.poolsDistribution?.[pName] ||
         tournament.participants.filter(pId => qualifMatches.some(m => m.poolName === pName && (m.player1Id === pId || m.player2Id === pId)));
@@ -168,12 +171,12 @@ export function getTournamentQualificationStatus(
 
       const isPoolAllDone = poolQualifMatches.length > 0 && poolQualifMatches.every(m => isRealFinishedMatch(m, players));
       if (isFinalLaunched || isPoolAllDone) {
-        sortedPool.slice(0, qualPerPool).forEach(p => { p.isSure = true; });
-      } else {
+        sortedPool.slice(0, directQualPerPool).forEach(p => { p.isSure = true; });
+      } else if (directQualPerPool > 0) {
         sortedPool.forEach(p => {
           if (p.played > 0 && p.pts > 0) {
             const competitorsWhoCanTieOrBeat = sortedPool.filter(other => other.id !== p.id && other.maxPossiblePts >= p.pts).length;
-            if (competitorsWhoCanTieOrBeat < qualPerPool) {
+            if (competitorsWhoCanTieOrBeat < directQualPerPool) {
               p.isSure = true;
             }
           }
@@ -237,13 +240,40 @@ export function getTournamentQualificationStatus(
   let ranking: PlayerQualifStat[] = [];
 
   if (isMultiPool) {
-    // Interleave the pool rankings (1st of A, 1st of B, 2nd of A, 2nd of B...) pour croiser les têtes de série
-    const maxPoolSize = Math.max(...poolNames.map(p => rankingsByPool[p]?.length || 0));
+    // Comparateur objectif inter-poules (équitable même si les poules ont des tailles différentes) :
+    // 1. Points par match joué (taux de victoire), 2. Points bruts, 3. Différence de manches par match,
+    // 4. Différence de manches brute, 5. Manches gagnées, 6. ID déterministe.
+    const compareCrossPool = (a: PlayerQualifStat, b: PlayerQualifStat): number => {
+      const ppmA = a.played > 0 ? a.pts / a.played : 0;
+      const ppmB = b.played > 0 ? b.pts / b.played : 0;
+      if (Math.abs(ppmB - ppmA) > 1e-6) return ppmB - ppmA;
+      if (b.pts !== a.pts) return b.pts - a.pts;
+      const dpmA = a.played > 0 ? (a.sf - a.sa) / a.played : 0;
+      const dpmB = b.played > 0 ? (b.sf - b.sa) / b.played : 0;
+      if (Math.abs(dpmB - dpmA) > 1e-6) return dpmB - dpmA;
+      const diffDiff = (b.sf - b.sa) - (a.sf - a.sa);
+      if (diffDiff !== 0) return diffDiff;
+      if (b.sf !== a.sf) return b.sf - a.sf;
+      return a.id.localeCompare(b.id);
+    };
+
+    const maxPoolSize = Math.max(0, ...poolNames.map(p => rankingsByPool[p]?.length || 0));
     for (let r = 0; r < maxPoolSize; r++) {
+      const rankTier: PlayerQualifStat[] = [];
       poolNames.forEach(pName => {
         const p = rankingsByPool[pName]?.[r];
-        if (p) ranking.push(p);
+        if (p) rankTier.push(p);
       });
+      rankTier.sort(compareCrossPool);
+
+      // Si ce rang correspond au rang des repêchés (meilleurs 2èmes/3èmes) et que toutes les poules sont finies
+      if (r === directQualPerPool && wildcardsCount > 0 && (isFinalLaunched || isQualifAllDone)) {
+        rankTier.slice(0, wildcardsCount).forEach(p => {
+          p.isSure = true;
+        });
+      }
+
+      ranking.push(...rankTier);
     }
   } else {
     ranking = Object.values(pStats).sort((a, b) => {
@@ -303,6 +333,8 @@ export function getTournamentQualificationStatus(
     poolNames,
     isMultiPool,
     numQualifiers,
+    directQualPerPool,
+    wildcardsCount,
     totalQualifMatches,
     finishedQualifMatches
   };

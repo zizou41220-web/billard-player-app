@@ -359,44 +359,52 @@ try {
   }
 } catch {}
 
-let supabaseDirectorChannel: ReturnType<typeof supabase.channel> | null = null;
-let currentSubscribedClubKey = '';
+type DirectorStateListener = (state: MultiCamDirectorState) => void;
+
+interface DirectorChannelEntry {
+  channel: ReturnType<typeof supabase.channel>;
+  listeners: Set<DirectorStateListener>;
+  subscribed: boolean;
+}
+
+const directorChannelRegistry = new Map<string, DirectorChannelEntry>();
+
+export const normalizeDirectorState = (parsed: any): MultiCamDirectorState => ({
+  ...DEFAULT_DIRECTOR_STATE,
+  ...(parsed || {}),
+  situation:
+    parsed?.situation === 'cuescore_live'
+      ? 'cuescore_live'
+      : parsed?.situation === 'regional_match'
+        ? 'regional_match'
+        : 'club_tables',
+  regionalMatch: {
+    ...DEFAULT_REGIONAL_MATCH,
+    ...(parsed?.regionalMatch || {})
+  },
+  shotClock: {
+    ...DEFAULT_SHOT_CLOCK,
+    ...(parsed?.shotClock || {})
+  },
+  mosaicHeader: {
+    ...DEFAULT_MOSAIC_HEADER,
+    ...(parsed?.mosaicHeader || {})
+  },
+  cameras: Array.isArray(parsed?.cameras) && parsed.cameras.length > 0
+    ? parsed.cameras.map((c: DirectorCameraSlot) =>
+        c && (c.sourceType === 'external' || c.sourceType === 'vdo' || c.sourceType === 'screen_capture')
+          ? { ...c, sourceType: 'smartphone_webrtc' as DirectorCameraSourceType }
+          : c
+      )
+    : DEFAULT_CAMERAS
+});
 
 export const loadDirectorState = (clubId: string): MultiCamDirectorState => {
   if (typeof window === 'undefined') return DEFAULT_DIRECTOR_STATE;
   try {
     const raw = localStorage.getItem(getDirectorStorageKey(clubId));
     if (!raw) return DEFAULT_DIRECTOR_STATE;
-    const parsed = JSON.parse(raw);
-    return {
-      ...DEFAULT_DIRECTOR_STATE,
-      ...parsed,
-      situation:
-        parsed.situation === 'cuescore_live'
-          ? 'cuescore_live'
-          : parsed.situation === 'regional_match'
-            ? 'regional_match'
-            : 'club_tables',
-      regionalMatch: {
-        ...DEFAULT_REGIONAL_MATCH,
-        ...(parsed.regionalMatch || {})
-      },
-      shotClock: {
-        ...DEFAULT_SHOT_CLOCK,
-        ...(parsed.shotClock || {})
-      },
-      mosaicHeader: {
-        ...DEFAULT_MOSAIC_HEADER,
-        ...(parsed.mosaicHeader || {})
-      },
-      cameras: Array.isArray(parsed.cameras) && parsed.cameras.length > 0
-        ? parsed.cameras.map((c: DirectorCameraSlot) =>
-            c && (c.sourceType === 'external' || c.sourceType === 'vdo' || c.sourceType === 'screen_capture')
-              ? { ...c, sourceType: 'smartphone_webrtc' as DirectorCameraSourceType }
-              : c
-          )
-        : DEFAULT_CAMERAS
-    };
+    return normalizeDirectorState(JSON.parse(raw));
   } catch {
     return DEFAULT_DIRECTOR_STATE;
   }
@@ -432,7 +440,8 @@ export const saveDirectorState = (
       } catch {}
 
       try {
-        supabaseDirectorChannel?.send({
+        const regEntry = directorChannelRegistry.get(clubId || 'default');
+        regEntry?.channel.send({
           type: 'broadcast',
           event: 'director_state',
           payload: { clubId, state: stamped }
@@ -510,29 +519,12 @@ export const subscribeToDirectorState = (
 ): (() => void) => {
   if (typeof window === 'undefined') return () => {};
   const storageKey = getDirectorStorageKey(clubId);
-
-  const normalize = (parsed: any): MultiCamDirectorState => ({
-    ...DEFAULT_DIRECTOR_STATE,
-    ...parsed,
-    situation:
-      parsed?.situation === 'cuescore_live'
-        ? 'cuescore_live'
-        : parsed?.situation === 'regional_match'
-          ? 'regional_match'
-          : 'club_tables',
-    regionalMatch: {
-      ...DEFAULT_REGIONAL_MATCH,
-      ...(parsed?.regionalMatch || {})
-    },
-    cameras: Array.isArray(parsed?.cameras) && parsed.cameras.length > 0
-      ? parsed.cameras
-      : DEFAULT_CAMERAS
-  });
+  const clubKey = clubId || 'default';
 
   const handleStorage = (e: StorageEvent) => {
     if (e.key === storageKey && e.newValue) {
       try {
-        onUpdate(normalize(JSON.parse(e.newValue)));
+        onUpdate(normalizeDirectorState(JSON.parse(e.newValue)));
       } catch {}
     }
   };
@@ -540,7 +532,7 @@ export const subscribeToDirectorState = (
   const handleCustomEvent = (e: Event) => {
     const detail = (e as CustomEvent)?.detail;
     if (detail && detail.clubId === clubId && detail.state) {
-      onUpdate(normalize(detail.state));
+      onUpdate(normalizeDirectorState(detail.state));
     }
   };
 
@@ -550,7 +542,7 @@ export const subscribeToDirectorState = (
       try {
         localStorage.setItem(storageKey, JSON.stringify(data.state));
       } catch {}
-      onUpdate(normalize(data.state));
+      onUpdate(normalizeDirectorState(data.state));
     }
   };
 
@@ -558,23 +550,26 @@ export const subscribeToDirectorState = (
   window.addEventListener('mb-director-state-updated', handleCustomEvent);
   directorBc?.addEventListener('message', handleBcMessage);
 
-  const subKey = `director_state_${clubId}`;
-  if (currentSubscribedClubKey !== subKey) {
-    if (supabaseDirectorChannel) {
-      try {
-        supabase.removeChannel(supabaseDirectorChannel);
-      } catch {}
-    }
-    currentSubscribedClubKey = subKey;
-    supabaseDirectorChannel = supabase
-      .channel(`public:${subKey}`)
+  let entry = directorChannelRegistry.get(clubKey);
+  if (!entry) {
+    const subKey = `director_state_${clubKey}`;
+    const listeners = new Set<DirectorStateListener>();
+    const channel = supabase.channel(`public:${subKey}`);
+    entry = { channel, listeners, subscribed: false };
+    directorChannelRegistry.set(clubKey, entry);
+
+    const activeEntry = entry;
+    channel
       .on('broadcast', { event: 'director_state' }, (payload) => {
         const data = payload?.payload;
         if (data && data.clubId === clubId && data.state) {
           try {
             localStorage.setItem(storageKey, JSON.stringify(data.state));
           } catch {}
-          onUpdate(normalize(data.state));
+          const normalized = normalizeDirectorState(data.state);
+          activeEntry.listeners.forEach(cb => {
+            try { cb(normalized); } catch {}
+          });
         }
       })
       .on('broadcast', { event: 'request_director_state' }, (payload) => {
@@ -582,18 +577,21 @@ export const subscribeToDirectorState = (
         if (req && req.clubId === clubId) {
           const current = loadDirectorState(clubId);
           if (current.updatedAt > 0) {
-            supabaseDirectorChannel?.send({
-              type: 'broadcast',
-              event: 'director_state',
-              payload: { clubId, state: current }
-            });
+            try {
+              activeEntry.channel.send({
+                type: 'broadcast',
+                event: 'director_state',
+                payload: { clubId, state: current }
+              });
+            } catch {}
           }
         }
       })
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
+          activeEntry.subscribed = true;
           try {
-            supabaseDirectorChannel?.send({
+            activeEntry.channel.send({
               type: 'broadcast',
               event: 'request_director_state',
               payload: { clubId }
@@ -601,9 +599,9 @@ export const subscribeToDirectorState = (
           } catch {}
         }
       });
-  } else if (supabaseDirectorChannel) {
+  } else if (entry.subscribed) {
     try {
-      supabaseDirectorChannel.send({
+      entry.channel.send({
         type: 'broadcast',
         event: 'request_director_state',
         payload: { clubId }
@@ -611,10 +609,23 @@ export const subscribeToDirectorState = (
     } catch {}
   }
 
+  entry.listeners.add(onUpdate);
+
   return () => {
     window.removeEventListener('storage', handleStorage);
     window.removeEventListener('mb-director-state-updated', handleCustomEvent);
     directorBc?.removeEventListener('message', handleBcMessage);
+
+    const reg = directorChannelRegistry.get(clubKey);
+    if (reg) {
+      reg.listeners.delete(onUpdate);
+      if (reg.listeners.size === 0) {
+        directorChannelRegistry.delete(clubKey);
+        try {
+          supabase.removeChannel(reg.channel);
+        } catch {}
+      }
+    }
   };
 };
 
@@ -639,12 +650,101 @@ export const saveStreamDestinations = (clubId: string, config: StreamDestination
   } catch {}
 };
 
+export interface TurnServerConfig {
+  urls: string;
+  username?: string;
+  credential?: string;
+}
+
+const TURN_CONFIG_STORAGE_KEY = 'mcb_turn_config';
+const CUSTOM_RELAY_URL_STORAGE_KEY = 'mcb_custom_relay_url';
+
+export const loadTurnConfig = (): TurnServerConfig | null => {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(TURN_CONFIG_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const urls = typeof parsed?.urls === 'string' ? parsed.urls.trim() : '';
+    if (!urls) return null;
+    return {
+      urls,
+      username: typeof parsed?.username === 'string' ? parsed.username.trim() : '',
+      credential: typeof parsed?.credential === 'string' ? parsed.credential : ''
+    };
+  } catch {
+    return null;
+  }
+};
+
+export const saveTurnConfig = (config: TurnServerConfig | null): void => {
+  if (typeof window === 'undefined') return;
+  try {
+    const urls = config?.urls?.trim() || '';
+    if (!urls) {
+      localStorage.removeItem(TURN_CONFIG_STORAGE_KEY);
+      return;
+    }
+    localStorage.setItem(
+      TURN_CONFIG_STORAGE_KEY,
+      JSON.stringify({
+        urls,
+        username: config?.username?.trim() || '',
+        credential: config?.credential || ''
+      })
+    );
+  } catch {}
+};
+
+export const getCustomRelayUrl = (): string => {
+  if (typeof window === 'undefined') return '';
+  try {
+    return (localStorage.getItem(CUSTOM_RELAY_URL_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+};
+
+export const setCustomRelayUrl = (url: string): void => {
+  if (typeof window === 'undefined') return;
+  try {
+    const trimmed = (url || '').trim();
+    if (!trimmed) {
+      localStorage.removeItem(CUSTOM_RELAY_URL_STORAGE_KEY);
+    } else {
+      localStorage.setItem(CUSTOM_RELAY_URL_STORAGE_KEY, trimmed);
+    }
+  } catch {}
+};
+
 export const RTC_ICE_CONFIG: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' }
   ]
+};
+
+export const getRtcIceConfig = (): RTCConfiguration => {
+  const iceServers: RTCIceServer[] = [
+    ...(RTC_ICE_CONFIG.iceServers || [])
+  ];
+  const turn = loadTurnConfig();
+  if (turn && turn.urls) {
+    const urlList = turn.urls
+      .split(/[\s,;]+/)
+      .map(u => u.trim())
+      .filter(Boolean);
+    if (urlList.length > 0) {
+      const turnServer: RTCIceServer = {
+        urls: urlList.length === 1 ? urlList[0] : urlList,
+        ...(turn.username ? { username: turn.username } : {}),
+        ...(turn.credential ? { credential: turn.credential } : {})
+      };
+      iceServers.push(turnServer);
+    }
+  }
+  return { iceServers };
 };
 
 export interface CameraSignalingHandle {

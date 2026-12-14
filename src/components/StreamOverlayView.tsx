@@ -151,84 +151,102 @@ const MultiTableVideoTile: React.FC<MultiTableTileProps> = ({
       boxSizing: 'border-box'
     }}>
       {/* Video Layer */}
-      {sourceMode === 'ext' && activeExtVideo ? (
-        <iframe
-          src={formatEmbedVideoUrl(activeExtVideo)}
-          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-          allowFullScreen
-          referrerPolicy="strict-origin-when-cross-origin"
-          style={{
-            position: 'absolute',
-            inset: 0,
-            width: '100%',
-            height: '100%',
-            border: 'none',
-            transform: `rotate(${tileRotation}deg) scale(${tileZoom})`,
-            transformOrigin: 'center center',
-            transition: 'transform 0.2s ease',
-            zIndex: 0
-          }}
-          title={`YouTube ${table.name || table.number}`}
-        />
-      ) : sourceMode === 'webrtc' && tableWebRtcCam ? (
-        <div style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', zIndex: 0 }}>
-          <WebRtcCameraPlayer
-            clubId={currentClub.id}
-            cameraId={tableWebRtcCam}
-            muted={true}
-            fill={fillTile}
-            rotation={tileRotation}
-            zoom={tileZoom}
-            videoFilter={buildCameraVideoFilter(directorCam)}
-            title={`Caméra ${table.name || table.number}`}
-          />
-        </div>
-      ) : sourceMode === 'vdo' ? (
-        <div style={{
-          position: 'absolute',
-          inset: 0,
-          width: '100%',
-          height: '100%',
-          overflow: 'hidden',
-          zIndex: 0,
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center'
-        }}>
-          <iframe
-            src={`https://vdo.ninja/?view=${encodeURIComponent(defaultVdoRoom)}&cleanoutput&autoplay&muted${fillTile ? '&cover' : ''}`}
-            allow="autoplay; camera; microphone; fullscreen; picture-in-picture"
-            style={{
-              width: (tileRotation === 90 || tileRotation === 270) ? '100%' : '100%',
-              height: (tileRotation === 90 || tileRotation === 270) ? '100%' : '100%',
-              border: 'none',
-              transform: `rotate(${tileRotation}deg) scale(${tileZoom})`,
+      {(() => {
+        const normTileRot = ((tileRotation % 360) + 360) % 360;
+        const isTileQuarter = normTileRot === 90 || normTileRot === 270;
+        const tileMediaStyle: React.CSSProperties = isTileQuarter
+          ? {
+              position: 'absolute',
+              top: '50%',
+              left: '50%',
+              width: '100cqh',
+              height: '100cqw',
+              transform: `translate(-50%, -50%) rotate(${normTileRot}deg) scale(${tileZoom})`,
               transformOrigin: 'center center',
               transition: 'transform 0.2s ease'
-            }}
-            title={`Caméra ${table.name || table.number}`}
-          />
-        </div>
-      ) : (
-        <video
-          ref={videoRef}
-          autoPlay
-          playsInline
-          muted
-          style={{
-            position: 'absolute',
-            inset: 0,
-            width: '100%',
-            height: '100%',
-            objectFit: fillTile ? 'cover' : 'contain',
-            transform: `rotate(${tileRotation}deg) scale(${tileZoom})`,
-            transformOrigin: 'center center',
-            filter: buildCameraVideoFilter(directorCam) !== 'none' ? buildCameraVideoFilter(directorCam) : undefined,
-            transition: 'transform 0.2s ease',
-            zIndex: 0
-          }}
-        />
-      )}
+            }
+          : {
+              position: 'absolute',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              transform: `rotate(${normTileRot}deg) scale(${tileZoom})`,
+              transformOrigin: 'center center',
+              transition: 'transform 0.2s ease'
+            };
+
+        if (sourceMode === 'ext' && activeExtVideo) {
+          return (
+            <div style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', overflow: 'hidden', containerType: 'size', zIndex: 0 }}>
+              <iframe
+                src={formatEmbedVideoUrl(activeExtVideo)}
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                allowFullScreen
+                referrerPolicy="strict-origin-when-cross-origin"
+                style={{
+                  ...tileMediaStyle,
+                  border: 'none'
+                }}
+                title={`YouTube ${table.name || table.number}`}
+              />
+            </div>
+          );
+        }
+        if (sourceMode === 'webrtc' && tableWebRtcCam) {
+          return (
+            <div style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', zIndex: 0 }}>
+              <WebRtcCameraPlayer
+                clubId={currentClub.id}
+                cameraId={tableWebRtcCam}
+                muted={true}
+                fill={fillTile}
+                rotation={tileRotation}
+                zoom={tileZoom}
+                videoFilter={buildCameraVideoFilter(directorCam)}
+                title={`Caméra ${table.name || table.number}`}
+              />
+            </div>
+          );
+        }
+        if (sourceMode === 'vdo') {
+          return (
+            <div style={{
+              position: 'absolute',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              overflow: 'hidden',
+              containerType: 'size',
+              zIndex: 0
+            }}>
+              <iframe
+                src={`https://vdo.ninja/?view=${encodeURIComponent(defaultVdoRoom)}&cleanoutput&autoplay&muted${fillTile ? '&cover' : ''}`}
+                allow="autoplay; camera; microphone; fullscreen; picture-in-picture"
+                style={{
+                  ...tileMediaStyle,
+                  border: 'none'
+                }}
+                title={`Caméra ${table.name || table.number}`}
+              />
+            </div>
+          );
+        }
+        return (
+          <div style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', overflow: 'hidden', containerType: 'size', zIndex: 0 }}>
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              style={{
+                ...tileMediaStyle,
+                objectFit: fillTile ? 'cover' : 'contain',
+                filter: buildCameraVideoFilter(directorCam) !== 'none' ? buildCameraVideoFilter(directorCam) : undefined
+              }}
+            />
+          </div>
+        );
+      })()}
 
       {/* Compact Scoreboard Overlay (Matchroom Lower-Third Style) */}
       <div style={{
@@ -962,24 +980,35 @@ const StreamOverlayView: React.FC<StreamOverlayViewProps> = ({ tableParam }) => 
       {/* 2. Local Fixed USB Camera Background */}
       {isLocalBroadcast && (
         <>
-          <video
-            ref={videoRef}
-            autoPlay
-            playsInline
-            muted
-            style={{
-              position: 'absolute',
-              inset: 0,
-              width: '100%',
-              height: '100%',
-              objectFit: fillScreen ? 'cover' : 'contain',
-              transform: `rotate(${videoRotation}deg) scale(${videoZoom})`,
-              transformOrigin: 'center center',
-              transition: 'transform 0.25s ease',
-              zIndex: 0,
-              background: '#050814'
-            }}
-          />
+          <div style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', overflow: 'hidden', containerType: 'size', zIndex: 0, background: '#050814' }}>
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              style={{
+                position: 'absolute',
+                ...(videoRotation === 90 || videoRotation === 270
+                  ? {
+                      top: '50%',
+                      left: '50%',
+                      width: '100cqh',
+                      height: '100cqw',
+                      transform: `translate(-50%, -50%) rotate(${videoRotation}deg) scale(${videoZoom})`
+                    }
+                  : {
+                      inset: 0,
+                      width: '100%',
+                      height: '100%',
+                      transform: `rotate(${videoRotation}deg) scale(${videoZoom})`
+                    }),
+                objectFit: fillScreen ? 'cover' : 'contain',
+                transformOrigin: 'center center',
+                transition: 'transform 0.25s ease',
+                background: '#050814'
+              }}
+            />
+          </div>
           {camError && (
             <div style={{
               position: 'absolute',
@@ -1004,25 +1033,36 @@ const StreamOverlayView: React.FC<StreamOverlayViewProps> = ({ tableParam }) => 
 
       {/* 3. External IP Camera / YouTube / Facebook Embed Background */}
       {effectiveExternalVideo && !effectiveWebRtcCam && !effectiveVdoRoom && !isLocalBroadcast && (
-        <iframe
-          src={formatEmbedVideoUrl(effectiveExternalVideo)}
-          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-          allowFullScreen
-          referrerPolicy="strict-origin-when-cross-origin"
-          style={{
-            position: 'absolute',
-            inset: 0,
-            width: '100%',
-            height: '100%',
-            border: 'none',
-            transform: `rotate(${videoRotation}deg) scale(${videoZoom})`,
-            transformOrigin: 'center center',
-            transition: 'transform 0.25s ease',
-            zIndex: 0,
-            background: '#050814'
-          }}
-          title="Flux Vidéo Externe"
-        />
+        <div style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', overflow: 'hidden', containerType: 'size', zIndex: 0, background: '#050814' }}>
+          <iframe
+            src={formatEmbedVideoUrl(effectiveExternalVideo)}
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+            allowFullScreen
+            referrerPolicy="strict-origin-when-cross-origin"
+            style={{
+              position: 'absolute',
+              ...(videoRotation === 90 || videoRotation === 270
+                ? {
+                    top: '50%',
+                    left: '50%',
+                    width: '100cqh',
+                    height: '100cqw',
+                    transform: `translate(-50%, -50%) rotate(${videoRotation}deg) scale(${videoZoom})`
+                  }
+                : {
+                    inset: 0,
+                    width: '100%',
+                    height: '100%',
+                    transform: `rotate(${videoRotation}deg) scale(${videoZoom})`
+                  }),
+              border: 'none',
+              transformOrigin: 'center center',
+              transition: 'transform 0.25s ease',
+              background: '#050814'
+            }}
+            title="Flux Vidéo Externe"
+          />
+        </div>
       )}
 
       {/* Floating Toolbar for Fixed Camera Selection, Zoom, Rotation & Fullscreen */}
