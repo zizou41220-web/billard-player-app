@@ -4,6 +4,7 @@ import { Match, MatchMetadata, Player, Table, Tournament } from './types';
 import { computeAllPlayersStats, createDefaultPlayerStats } from './utils/playerStats';
 import { generateFigurineSvg, isCustomPlayerPhoto } from './utils/avatar';
 import { applyCloudOverlayProjectsRow, isOverlayProjectsCloudRow } from './utils/liveOverlay';
+import { applyCloudDirectorStateRow, isDirectorStateCloudRow, pushDirectorStateToCloud } from './utils/multiCamDirector';
 
 let receivingDepth = 0;
 const isReceivingSync = () => receivingDepth > 0;
@@ -11,8 +12,70 @@ const isReceivingSync = () => receivingDepth > 0;
 let hasClubColumn = false;
 let subscribedClubId: string | null = null;
 let activeChannels: ReturnType<typeof supabase.channel>[] = [];
+let realtimeReconnectTimer: number | null = null;
+let lifecycleListenersAttached = false;
+let lastVisibilitySyncAt = 0;
+let obsSafetyResyncTimer: number | null = null;
 let pendingInitSyncClubId: string | null = null;
 let pendingInitSyncPromise: Promise<void> | null = null;
+
+const isObsReadOnlyMode = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return Boolean(params.get('overlay') || params.get('stream') || params.get('tv'));
+  } catch {
+    return false;
+  }
+};
+
+const applyClubProfileToStoreIfPresent = (clubId: string, row: any) => {
+  const profile = row?.settings?.clubProfile;
+  if (!profile || typeof profile !== 'object') return;
+  const state = useStore.getState();
+  if (sanitizeClubId(state.currentClub.id) !== sanitizeClubId(clubId)) return;
+  const nextName = typeof profile.name === 'string' && profile.name.trim() ? profile.name.trim() : state.currentClub.name;
+  const nextLogo = typeof profile.logoUrl === 'string' && profile.logoUrl.trim() ? profile.logoUrl.trim() : state.currentClub.logoUrl;
+  if (nextName !== state.currentClub.name || nextLogo !== state.currentClub.logoUrl) {
+    useStore.setState({
+      currentClub: {
+        ...state.currentClub,
+        name: nextName,
+        logoUrl: nextLogo
+      }
+    });
+  }
+};
+
+const attachSyncLifecycleListeners = () => {
+  if (typeof window === 'undefined' || lifecycleListenersAttached) return;
+  lifecycleListenersAttached = true;
+
+  window.addEventListener('online', () => {
+    initSync().catch(() => {});
+  });
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && navigator.onLine !== false) {
+        const now = Date.now();
+        if (now - lastVisibilitySyncAt >= 5000) {
+          lastVisibilitySyncAt = now;
+          initSync().catch(() => {});
+        }
+      }
+    });
+  }
+
+  // Filet de sécurité léger (60s) en mode OBS Browser Source CEF pour tenir 3–6 h sans gel silencieux
+  if (isObsReadOnlyMode() && obsSafetyResyncTimer === null) {
+    obsSafetyResyncTimer = window.setInterval(() => {
+      if (navigator.onLine !== false) {
+        initSync().catch(() => {});
+      }
+    }, 60_000);
+  }
+};
 
 const logSupabaseError = (context: string) => ({ error }: { error: unknown }) => {
   if (error) console.warn(`[Supabase] ${context}:`, error);
@@ -450,7 +513,7 @@ const saveClubStateCache = (state: {
   matches: Record<string, Match>;
   tournaments: Record<string, Tournament>;
 }) => {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || isObsReadOnlyMode()) return;
   const clubId = sanitizeClubId(state.currentClub.id);
   try {
     localStorage.setItem(`mb_state_cache_${clubId}`, JSON.stringify({
@@ -482,11 +545,32 @@ const setupRealtimeChannels = (clubId: string) => {
   const cleanClubId = sanitizeClubId(clubId);
   if (subscribedClubId === cleanClubId && activeChannels.length > 0) return;
 
+  if (realtimeReconnectTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(realtimeReconnectTimer);
+    realtimeReconnectTimer = null;
+  }
+
   for (const ch of activeChannels) {
     supabase.removeChannel(ch);
   }
   activeChannels = [];
   subscribedClubId = cleanClubId;
+
+  const scheduleRealtimeReconnect = (failedChannel: ReturnType<typeof supabase.channel>) => {
+    if (typeof window === 'undefined') return;
+    if (subscribedClubId !== cleanClubId || !activeChannels.includes(failedChannel)) return;
+    if (realtimeReconnectTimer !== null) return;
+    realtimeReconnectTimer = window.setTimeout(() => {
+      realtimeReconnectTimer = null;
+      if (subscribedClubId !== cleanClubId) return;
+      for (const ch of activeChannels) {
+        try { supabase.removeChannel(ch); } catch {}
+      }
+      activeChannels = [];
+      subscribedClubId = null;
+      initSync().catch(() => {});
+    }, 5000);
+  };
 
   const tablesToSync = ['tournoi2_players', 'tournoi2_tables', 'tournoi2_matches', 'tournoi2_tournaments'];
 
@@ -578,6 +662,24 @@ const setupRealtimeChannels = (clubId: string) => {
           if (storeKey === 'tournaments') {
             if (isOverlayProjectsCloudRow(data)) {
               applyCloudOverlayProjectsRow(state.currentClub.id, data);
+              return state;
+            }
+            if (isDirectorStateCloudRow(data)) {
+              applyCloudDirectorStateRow(state.currentClub.id, data);
+              const profile = data?.settings?.clubProfile;
+              if (profile && typeof profile === 'object') {
+                const nextName = typeof profile.name === 'string' && profile.name.trim() ? profile.name.trim() : state.currentClub.name;
+                const nextLogo = typeof profile.logoUrl === 'string' && profile.logoUrl.trim() ? profile.logoUrl.trim() : state.currentClub.logoUrl;
+                if (nextName !== state.currentClub.name || nextLogo !== state.currentClub.logoUrl) {
+                  return {
+                    currentClub: {
+                      ...state.currentClub,
+                      name: nextName,
+                      logoUrl: nextLogo
+                    }
+                  };
+                }
+              }
               return state;
             }
             const existingT = state.tournaments[data.id];
@@ -683,13 +785,19 @@ const setupRealtimeChannels = (clubId: string) => {
     } else {
       channel.on('postgres_changes', { event: '*', schema: 'public', table }, handlePayload);
     }
-    channel.subscribe();
+    channel.subscribe((status) => {
+      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+        console.warn(`[Supabase Realtime] Canal ${table} (${cleanClubId}) état ${status} — reconnexion programmée`);
+        scheduleRealtimeReconnect(channel);
+      }
+    });
     activeChannels.push(channel);
   });
 };
 
 // Initial fetch (deduplicated per club so parallel callers await the same fresh cloud sync)
 const runInitSync = async () => {
+  attachSyncLifecycleListeners();
   const currentClubId = sanitizeClubId(useStore.getState().currentClub.id);
 
   receivingDepth++;
@@ -742,10 +850,16 @@ const runInitSync = async () => {
 
     const rawTournaments: Record<string, Tournament> = {};
     const metaByMatchId: Record<string, MatchMetadata> = {};
+    let cloudDirectorRow: any = null;
     if (!tournamentsRes.error && tournamentsRes.data) {
       tournamentsRes.data.forEach(d => {
         if (isOverlayProjectsCloudRow(d)) {
           applyCloudOverlayProjectsRow(currentClubId, d);
+          return;
+        }
+        if (isDirectorStateCloudRow(d)) {
+          applyCloudDirectorStateRow(currentClubId, d);
+          cloudDirectorRow = d;
           return;
         }
         const tour = mapDBToTournament(d);
@@ -796,6 +910,10 @@ const runInitSync = async () => {
       matches: rawMatches,
       tournaments: rawTournaments
     });
+
+    if (cloudDirectorRow) {
+      applyClubProfileToStoreIfPresent(currentClubId, cloudDirectorRow);
+    }
 
     // Auto-heal table <-> match associations if desynced
     const stateNow = useStore.getState();
@@ -1093,6 +1211,14 @@ useStore.subscribe(async (state, prevState) => {
   if (isReceivingSync()) return;
 
   const clubId = sanitizeClubId(state.currentClub.id);
+
+  // Sync club profile (name/logoUrl) to Cloud director state row for OBS CEF instances
+  if (
+    state.currentClub.name !== prevState.currentClub.name ||
+    state.currentClub.logoUrl !== prevState.currentClub.logoUrl
+  ) {
+    pushDirectorStateToCloud(clubId).catch(() => {});
+  }
 
   // Diff Players (skip unchanged persisted fields to prevent write storms after stats recompute)
   if (state.players !== prevState.players) {

@@ -9,6 +9,7 @@ import {
   buildCameraVideoFilter,
   createCameraSignalingChannel,
   getRtcIceConfig,
+  hydrateDirectorStateFromCloud,
   isVirtualScreenSource,
   loadDirectorState,
   saveDirectorState,
@@ -247,7 +248,7 @@ const DirectorOutputTile: React.FC<DirectorOutputTileProps> = ({
 
   return (
     <div
-      onClick={isFocusedFullscreen || isHiddenByOtherFullscreen ? undefined : onClickTile}
+      onClick={isFocusedFullscreen || isHiddenByOtherFullscreen || isObsClean ? undefined : onClickTile}
       style={{
         position: isFocusedFullscreen ? 'fixed' : 'relative',
         inset: isFocusedFullscreen ? 0 : undefined,
@@ -264,7 +265,7 @@ const DirectorOutputTile: React.FC<DirectorOutputTileProps> = ({
             : '1px solid rgba(255,255,255,0.14)',
         opacity: isHiddenByOtherFullscreen ? 0 : 1,
         pointerEvents: isHiddenByOtherFullscreen ? 'none' : 'auto',
-        cursor: !isFocusedFullscreen && onClickTile ? 'pointer' : 'default',
+        cursor: !isFocusedFullscreen && !isObsClean && onClickTile ? 'pointer' : 'default',
         display: 'flex',
         flexDirection: 'column',
         justifyContent: 'flex-end',
@@ -274,7 +275,7 @@ const DirectorOutputTile: React.FC<DirectorOutputTileProps> = ({
           : '0.55rem',
         boxSizing: 'border-box'
       }}
-      title={isFocusedFullscreen ? undefined : 'Cliquer pour diffuser cette fenêtre en plein écran'}
+      title={isFocusedFullscreen || isObsClean ? undefined : 'Cliquer pour diffuser cette fenêtre en plein écran'}
     >
       <DirectorVideoElement
         slot={slot}
@@ -522,9 +523,18 @@ export const DirectorTvOutputView: React.FC<DirectorTvOutputViewProps> = ({ onEx
   useEffect(() => {
     setDirectorState(loadDirectorState(currentClub.id));
     setOverlayConfig(loadLiveOverlayConfig(currentClub.id, 'live'));
+    let cancelled = false;
+    hydrateDirectorStateFromCloud(currentClub.id)
+      .then((hydrated) => {
+        if (!cancelled && hydrated) {
+          setDirectorState(hydrated);
+        }
+      })
+      .catch(() => {});
     const u1 = subscribeToDirectorState(currentClub.id, setDirectorState);
     const u2 = subscribeToLiveOverlayConfig(currentClub.id, 'live', setOverlayConfig);
     return () => {
+      cancelled = true;
       u1();
       u2();
     };

@@ -200,6 +200,7 @@ export interface MultiCamDirectorState {
   activeAudioCameraId: string | null;
   mosaicLayout: DirectorMosaicLayout;
   mosaicHeader?: MosaicHeaderConfig;
+  obsFeaturedTableId?: string; // 'auto' ou ID de table vedette pour ?overlay=auto dans OBS
   isIntermission?: boolean;
   intermissionTitle?: string;
   intermissionSubtitle?: string;
@@ -317,6 +318,7 @@ export const DEFAULT_DIRECTOR_STATE: MultiCamDirectorState = {
   activeAudioCameraId: 'cam_1',
   mosaicLayout: 'auto',
   mosaicHeader: DEFAULT_MOSAIC_HEADER,
+  obsFeaturedTableId: 'auto',
   isIntermission: false,
   intermissionTitle: 'PAUSE — REPRISE DANS QUELQUES INSTANTS',
   intermissionSubtitle: '',
@@ -365,9 +367,211 @@ interface DirectorChannelEntry {
   channel: ReturnType<typeof supabase.channel>;
   listeners: Set<DirectorStateListener>;
   subscribed: boolean;
+  reconnectTimer: number | null;
 }
 
 const directorChannelRegistry = new Map<string, DirectorChannelEntry>();
+
+export const DIRECTOR_STATE_ROW_PREFIX = '__mcb_director_state_';
+
+export const getDirectorStateCloudRowId = (clubId: string) =>
+  `${DIRECTOR_STATE_ROW_PREFIX}${clubId || 'bc41'}`;
+
+export const isDirectorStateCloudRow = (row: any): boolean => {
+  if (!row) return false;
+  if (typeof row.id === 'string' && row.id.startsWith(DIRECTOR_STATE_ROW_PREFIX)) return true;
+  if (row.settings && row.settings.__kind === 'director_state_v1') return true;
+  return false;
+};
+
+const directorCloudPushTimers = new Map<string, number>();
+
+const readLocalClubProfile = (clubId: string): { name?: string; logoUrl?: string } => {
+  if (typeof window === 'undefined') return {};
+  try {
+    const name = localStorage.getItem(`mb_club_name_${clubId}`) || undefined;
+    const logoUrl = localStorage.getItem(`mb_club_logo_${clubId}`) || undefined;
+    return {
+      ...(name ? { name } : {}),
+      ...(logoUrl ? { logoUrl } : {})
+    };
+  } catch {
+    return {};
+  }
+};
+
+export const pushDirectorStateToCloud = async (
+  clubId: string
+): Promise<{ ok: boolean; error?: string }> => {
+  const cleanClubId = clubId || 'bc41';
+  const directorState = loadDirectorState(cleanClubId);
+  const turnConfig = loadTurnConfig();
+  const clubProfile = readLocalClubProfile(cleanClubId);
+  const rowId = getDirectorStateCloudRowId(cleanClubId);
+  const updatedAt = Math.max(directorState.updatedAt || 0, getTurnConfigUpdatedAt(), Date.now());
+
+  const baseRow: Record<string, any> = {
+    id: rowId,
+    name: '__mcb_director_state',
+    format: 'robin',
+    status: 'finished',
+    participants: [],
+    matches: [],
+    settings: {
+      __kind: 'director_state_v1',
+      clubId: cleanClubId,
+      directorState,
+      turnConfig,
+      clubProfile,
+      updatedAt
+    }
+  };
+
+  try {
+    const withClub = await supabase.from('tournoi2_tournaments').upsert({ ...baseRow, club_id: cleanClubId });
+    if (!withClub.error) return { ok: true };
+    if (withClub.error.message?.toLowerCase().includes('club_id')) {
+      const withoutClub = await supabase.from('tournoi2_tournaments').upsert(baseRow);
+      if (!withoutClub.error) return { ok: true };
+      return { ok: false, error: withoutClub.error.message };
+    }
+    return { ok: false, error: withClub.error.message };
+  } catch (err: any) {
+    return { ok: false, error: String(err?.message || 'Erreur réseau Cloud') };
+  }
+};
+
+const scheduleDirectorCloudPush = (clubId: string) => {
+  if (typeof window === 'undefined') return;
+  const cleanClubId = clubId || 'bc41';
+  const prevTimer = directorCloudPushTimers.get(cleanClubId);
+  if (prevTimer !== undefined) {
+    window.clearTimeout(prevTimer);
+  }
+  const timer = window.setTimeout(() => {
+    directorCloudPushTimers.delete(cleanClubId);
+    pushDirectorStateToCloud(cleanClubId).catch(() => {});
+  }, 400);
+  directorCloudPushTimers.set(cleanClubId, timer);
+};
+
+export const applyCloudDirectorStateRow = (clubId: string, row: any): boolean => {
+  if (!row || !isDirectorStateCloudRow(row)) return false;
+  const cleanClubId = clubId || 'bc41';
+  const expectedId = getDirectorStateCloudRowId(cleanClubId);
+  if (row.id && row.id !== expectedId) return false;
+
+  const settings = row.settings || {};
+  const cloudUpdatedAt = Number(settings.updatedAt) || 0;
+  let appliedAnything = false;
+
+  // 1. Hydrater MultiCamDirectorState si plus récent que l'état local
+  if (settings.directorState && typeof settings.directorState === 'object') {
+    const localState = loadDirectorState(cleanClubId);
+    const incomingState = normalizeDirectorState(settings.directorState);
+    const incomingTs = Math.max(Number(incomingState.updatedAt) || 0, cloudUpdatedAt);
+    const localTs = Number(localState.updatedAt) || 0;
+
+    if (localTs === 0 || incomingTs > localTs) {
+      const stamped: MultiCamDirectorState = {
+        ...incomingState,
+        updatedAt: incomingTs || Date.now()
+      };
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem(getDirectorStorageKey(cleanClubId), JSON.stringify(stamped));
+        } catch {}
+        try {
+          window.dispatchEvent(
+            new CustomEvent('mb-director-state-updated', {
+              detail: { clubId: cleanClubId, state: stamped }
+            })
+          );
+        } catch {}
+        try {
+          directorBc?.postMessage({ clubId: cleanClubId, state: stamped });
+        } catch {}
+      }
+      const regEntry = directorChannelRegistry.get(cleanClubId) || directorChannelRegistry.get('default');
+      if (regEntry) {
+        regEntry.listeners.forEach(cb => {
+          try { cb(stamped); } catch {}
+        });
+      }
+      appliedAnything = true;
+    }
+  }
+
+  // 2. Hydrater la config TURN (si présente et absente localement ou plus récente)
+  if (settings.turnConfig !== undefined && typeof window !== 'undefined') {
+    const localTurn = loadTurnConfig();
+    const localTurnTs = getTurnConfigUpdatedAt();
+    const cloudTurn = settings.turnConfig as TurnServerConfig | null;
+    if (cloudTurn && typeof cloudTurn.urls === 'string' && cloudTurn.urls.trim()) {
+      if (!localTurn || cloudUpdatedAt > localTurnTs) {
+        try {
+          localStorage.setItem(
+            TURN_CONFIG_STORAGE_KEY,
+            JSON.stringify({
+              urls: cloudTurn.urls.trim(),
+              username: typeof cloudTurn.username === 'string' ? cloudTurn.username.trim() : '',
+              credential: typeof cloudTurn.credential === 'string' ? cloudTurn.credential : ''
+            })
+          );
+          if (cloudUpdatedAt > 0) {
+            localStorage.setItem(TURN_CONFIG_UPDATED_AT_KEY, String(cloudUpdatedAt));
+          }
+          appliedAnything = true;
+        } catch {}
+      }
+    }
+  }
+
+  // 3. Hydrater le profil club (nom / logo) dans localStorage pour les instances OBS CEF vierges
+  if (settings.clubProfile && typeof settings.clubProfile === 'object' && typeof window !== 'undefined') {
+    const profileName = typeof settings.clubProfile.name === 'string' ? settings.clubProfile.name.trim() : '';
+    const profileLogo = typeof settings.clubProfile.logoUrl === 'string' ? settings.clubProfile.logoUrl.trim() : '';
+    try {
+      if (profileName) {
+        localStorage.setItem(`mb_club_name_${cleanClubId}`, profileName);
+        appliedAnything = true;
+      }
+      if (profileLogo) {
+        localStorage.setItem(`mb_club_logo_${cleanClubId}`, profileLogo);
+        appliedAnything = true;
+      }
+    } catch {}
+  }
+
+  return appliedAnything;
+};
+
+export const hydrateDirectorStateFromCloud = async (
+  clubId: string
+): Promise<MultiCamDirectorState | null> => {
+  const cleanClubId = clubId || 'bc41';
+  const rowId = getDirectorStateCloudRowId(cleanClubId);
+  try {
+    const { data, error } = await supabase
+      .from('tournoi2_tournaments')
+      .select('id, settings')
+      .eq('id', rowId)
+      .maybeSingle();
+
+    if (error) {
+      console.warn('[Supabase] hydrateDirectorStateFromCloud error:', error);
+      return null;
+    }
+    if (!data) {
+      return null;
+    }
+    applyCloudDirectorStateRow(cleanClubId, data);
+    return loadDirectorState(cleanClubId);
+  } catch (err) {
+    console.warn('[Supabase] hydrateDirectorStateFromCloud exception:', err);
+    return null;
+  }
+};
 
 export const normalizeDirectorState = (parsed: any): MultiCamDirectorState => ({
   ...DEFAULT_DIRECTOR_STATE,
@@ -390,6 +594,9 @@ export const normalizeDirectorState = (parsed: any): MultiCamDirectorState => ({
     ...DEFAULT_MOSAIC_HEADER,
     ...(parsed?.mosaicHeader || {})
   },
+  obsFeaturedTableId: typeof parsed?.obsFeaturedTableId === 'string' && parsed.obsFeaturedTableId.trim()
+    ? parsed.obsFeaturedTableId.trim()
+    : 'auto',
   cameras: Array.isArray(parsed?.cameras) && parsed.cameras.length > 0
     ? parsed.cameras.map((c: DirectorCameraSlot) =>
         c && (c.sourceType === 'external' || c.sourceType === 'vdo' || c.sourceType === 'screen_capture')
@@ -440,13 +647,36 @@ export const saveDirectorState = (
       } catch {}
 
       try {
-        const regEntry = directorChannelRegistry.get(clubId || 'default');
-        regEntry?.channel.send({
-          type: 'broadcast',
-          event: 'director_state',
-          payload: { clubId, state: stamped }
-        });
+        const clubKey = clubId || 'default';
+        const regEntry = directorChannelRegistry.get(clubKey);
+        if (regEntry) {
+          regEntry.channel.send({
+            type: 'broadcast',
+            event: 'director_state',
+            payload: { clubId, state: stamped }
+          });
+        } else {
+          // Aucun abonné local enregistré : envoi sur un canal éphémère pour notifier OBS immédiatement
+          const tempChannel = supabase.channel(`public:director_state_${clubKey}`);
+          tempChannel.subscribe((status) => {
+            if (status === 'SUBSCRIBED') {
+              try {
+                tempChannel.send({
+                  type: 'broadcast',
+                  event: 'director_state',
+                  payload: { clubId, state: stamped }
+                });
+              } catch {}
+              window.setTimeout(() => {
+                try { supabase.removeChannel(tempChannel); } catch {}
+              }, 1000);
+            }
+          });
+        }
       } catch {}
+
+      // Persistance Cloud débouclée (400 ms) pour PC pro → OBS CEF au démarrage à froid
+      scheduleDirectorCloudPush(clubId);
     }
   }
   return stamped;
@@ -550,24 +780,28 @@ export const subscribeToDirectorState = (
   window.addEventListener('mb-director-state-updated', handleCustomEvent);
   directorBc?.addEventListener('message', handleBcMessage);
 
-  let entry = directorChannelRegistry.get(clubKey);
-  if (!entry) {
+  const attachDirectorChannel = (targetEntry: DirectorChannelEntry) => {
     const subKey = `director_state_${clubKey}`;
-    const listeners = new Set<DirectorStateListener>();
     const channel = supabase.channel(`public:${subKey}`);
-    entry = { channel, listeners, subscribed: false };
-    directorChannelRegistry.set(clubKey, entry);
+    targetEntry.channel = channel;
+    targetEntry.subscribed = false;
 
-    const activeEntry = entry;
     channel
       .on('broadcast', { event: 'director_state' }, (payload) => {
         const data = payload?.payload;
         if (data && data.clubId === clubId && data.state) {
+          const currentLocal = loadDirectorState(clubId);
+          const incomingTs = Number(data.state.updatedAt) || 0;
+          const localTs = Number(currentLocal.updatedAt) || 0;
+          // Arbitrage par updatedAt : empêcher un vieil onglet d'écraser une config plus récente
+          if (localTs > 0 && incomingTs <= localTs) {
+            return;
+          }
           try {
             localStorage.setItem(storageKey, JSON.stringify(data.state));
           } catch {}
           const normalized = normalizeDirectorState(data.state);
-          activeEntry.listeners.forEach(cb => {
+          targetEntry.listeners.forEach(cb => {
             try { cb(normalized); } catch {}
           });
         }
@@ -578,7 +812,7 @@ export const subscribeToDirectorState = (
           const current = loadDirectorState(clubId);
           if (current.updatedAt > 0) {
             try {
-              activeEntry.channel.send({
+              targetEntry.channel.send({
                 type: 'broadcast',
                 event: 'director_state',
                 payload: { clubId, state: current }
@@ -589,16 +823,46 @@ export const subscribeToDirectorState = (
       })
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
-          activeEntry.subscribed = true;
+          targetEntry.subscribed = true;
+          if (targetEntry.reconnectTimer !== null) {
+            window.clearTimeout(targetEntry.reconnectTimer);
+            targetEntry.reconnectTimer = null;
+          }
           try {
-            activeEntry.channel.send({
+            targetEntry.channel.send({
               type: 'broadcast',
               event: 'request_director_state',
               payload: { clubId }
             });
           } catch {}
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          targetEntry.subscribed = false;
+          const reg = directorChannelRegistry.get(clubKey);
+          if (!reg || reg !== targetEntry || reg.listeners.size === 0 || reg.channel !== channel) {
+            return;
+          }
+          if (targetEntry.reconnectTimer === null) {
+            targetEntry.reconnectTimer = window.setTimeout(() => {
+              targetEntry.reconnectTimer = null;
+              const stillReg = directorChannelRegistry.get(clubKey);
+              if (!stillReg || stillReg !== targetEntry || stillReg.listeners.size === 0) return;
+              try {
+                supabase.removeChannel(targetEntry.channel);
+              } catch {}
+              attachDirectorChannel(targetEntry);
+              hydrateDirectorStateFromCloud(clubId).catch(() => {});
+            }, 5000);
+          }
         }
       });
+  };
+
+  let entry = directorChannelRegistry.get(clubKey);
+  if (!entry) {
+    const listeners = new Set<DirectorStateListener>();
+    entry = { channel: null as any, listeners, subscribed: false, reconnectTimer: null };
+    directorChannelRegistry.set(clubKey, entry);
+    attachDirectorChannel(entry);
   } else if (entry.subscribed) {
     try {
       entry.channel.send({
@@ -620,6 +884,10 @@ export const subscribeToDirectorState = (
     if (reg) {
       reg.listeners.delete(onUpdate);
       if (reg.listeners.size === 0) {
+        if (reg.reconnectTimer !== null) {
+          window.clearTimeout(reg.reconnectTimer);
+          reg.reconnectTimer = null;
+        }
         directorChannelRegistry.delete(clubKey);
         try {
           supabase.removeChannel(reg.channel);
@@ -657,7 +925,17 @@ export interface TurnServerConfig {
 }
 
 const TURN_CONFIG_STORAGE_KEY = 'mcb_turn_config';
+const TURN_CONFIG_UPDATED_AT_KEY = 'mcb_turn_config_updated_at';
 const CUSTOM_RELAY_URL_STORAGE_KEY = 'mcb_custom_relay_url';
+
+const getTurnConfigUpdatedAt = (): number => {
+  if (typeof window === 'undefined') return 0;
+  try {
+    return Number(localStorage.getItem(TURN_CONFIG_UPDATED_AT_KEY) || '0') || 0;
+  } catch {
+    return 0;
+  }
+};
 
 export const loadTurnConfig = (): TurnServerConfig | null => {
   if (typeof window === 'undefined') return null;
@@ -677,22 +955,25 @@ export const loadTurnConfig = (): TurnServerConfig | null => {
   }
 };
 
-export const saveTurnConfig = (config: TurnServerConfig | null): void => {
+export const saveTurnConfig = (config: TurnServerConfig | null, clubId?: string): void => {
   if (typeof window === 'undefined') return;
   try {
     const urls = config?.urls?.trim() || '';
     if (!urls) {
       localStorage.removeItem(TURN_CONFIG_STORAGE_KEY);
-      return;
+    } else {
+      localStorage.setItem(
+        TURN_CONFIG_STORAGE_KEY,
+        JSON.stringify({
+          urls,
+          username: config?.username?.trim() || '',
+          credential: config?.credential || ''
+        })
+      );
     }
-    localStorage.setItem(
-      TURN_CONFIG_STORAGE_KEY,
-      JSON.stringify({
-        urls,
-        username: config?.username?.trim() || '',
-        credential: config?.credential || ''
-      })
-    );
+    localStorage.setItem(TURN_CONFIG_UPDATED_AT_KEY, String(Date.now()));
+    const targetClubId = clubId || localStorage.getItem('mb_current_club_id') || 'bc41';
+    scheduleDirectorCloudPush(targetClubId);
   } catch {}
 };
 

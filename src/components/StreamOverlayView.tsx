@@ -16,6 +16,7 @@ import {
   DirectorCameraSlot,
   MultiCamDirectorState,
   buildCameraVideoFilter,
+  hydrateDirectorStateFromCloud,
   isVirtualScreenSource,
   loadDirectorState,
   subscribeToDirectorState
@@ -40,6 +41,7 @@ interface MultiTableTileProps {
   currentClub: Club;
   videoDevices: MediaDeviceInfo[];
   directorCam?: DirectorCameraSlot;
+  isObsClean?: boolean;
   onFocusTable: (tableId: string) => void;
 }
 
@@ -55,6 +57,7 @@ const MultiTableVideoTile: React.FC<MultiTableTileProps> = ({
   currentClub,
   videoDevices,
   directorCam,
+  isObsClean = false,
   onFocusTable
 }) => {
   const defaultVdoRoom = directorCam?.vdoRoom || `MCB_${currentClub.id}_${table.id}`;
@@ -400,6 +403,7 @@ const MultiTableVideoTile: React.FC<MultiTableTileProps> = ({
       </div>
 
       {/* Tile top-right mini toolbar */}
+      {!isObsClean && (
       <div style={{
         position: 'absolute',
         top: '8px',
@@ -500,12 +504,29 @@ const MultiTableVideoTile: React.FC<MultiTableTileProps> = ({
           ⤢ Seul
         </button>
       </div>
+      )}
     </div>
   );
 };
 
+const STAGE_PRIORITY: Record<string, number> = {
+  final: 100,
+  third_place: 90,
+  semi: 80,
+  quarter: 70,
+  round_of_16: 60,
+  round_of_32: 50,
+  round_of_64: 40,
+  qualif: 20
+};
+
 const StreamOverlayView: React.FC<StreamOverlayViewProps> = ({ tableParam }) => {
   const { tables, matches, players, tournaments, currentClub } = useStore();
+  const initialSearch = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const isObsClean = initialSearch?.get('obs') === '1';
+  const isTransparentMode =
+    initialSearch?.get('transparent') === '1' || initialSearch?.get('scoreOnly') === '1';
+
   const [activeTableParam, setActiveTableParam] = useState<string>(tableParam);
   const [onlyLiveTables, setOnlyLiveTables] = useState<boolean>(false);
   const [twoTablesStacked, setTwoTablesStacked] = useState<boolean>(false);
@@ -537,9 +558,28 @@ const StreamOverlayView: React.FC<StreamOverlayViewProps> = ({ tableParam }) => 
   const videoRef = React.useRef<HTMLVideoElement | null>(null);
   const screenContainerRef = React.useRef<HTMLDivElement | null>(null);
 
+  // Force true transparent body/html in OBS transparent/scoreOnly mode
+  useEffect(() => {
+    if (!isTransparentMode || typeof document === 'undefined') return;
+    document.documentElement.classList.add('mcb-obs-transparent');
+    document.body.classList.add('mcb-obs-transparent');
+    return () => {
+      document.documentElement.classList.remove('mcb-obs-transparent');
+      document.body.classList.remove('mcb-obs-transparent');
+    };
+  }, [isTransparentMode]);
+
   useEffect(() => {
     setOverlayConfig(loadLiveOverlayConfig(currentClub.id, 'live'));
     setDirectorState(loadDirectorState(currentClub.id));
+    let cancelled = false;
+    hydrateDirectorStateFromCloud(currentClub.id)
+      .then((hydrated) => {
+        if (!cancelled && hydrated) {
+          setDirectorState(hydrated);
+        }
+      })
+      .catch(() => {});
     const u1 = subscribeToLiveOverlayConfig(currentClub.id, 'live', (updated) => {
       setOverlayConfig(updated);
     });
@@ -547,6 +587,7 @@ const StreamOverlayView: React.FC<StreamOverlayViewProps> = ({ tableParam }) => 
       setDirectorState(updated);
     });
     return () => {
+      cancelled = true;
       u1();
       u2();
     };
@@ -561,21 +602,23 @@ const StreamOverlayView: React.FC<StreamOverlayViewProps> = ({ tableParam }) => 
     const params = new URLSearchParams(window.location.search);
     if (params.get('pos') === 'top') setPosition('top');
     else if (params.get('pos') === 'bottom') setPosition('bottom');
-    if (params.get('vdo')) setVdoRoom(params.get('vdo'));
-    if (params.get('cam')) setWebrtcCamParam(params.get('cam'));
-    if (params.get('broadcast') === '1') setIsLocalBroadcast(true);
-    if (params.get('video')) setExternalVideoUrl(params.get('video'));
+    if (!isTransparentMode) {
+      if (params.get('vdo')) setVdoRoom(params.get('vdo'));
+      if (params.get('cam')) setWebrtcCamParam(params.get('cam'));
+      if (params.get('broadcast') === '1') setIsLocalBroadcast(true);
+      if (params.get('video')) setExternalVideoUrl(params.get('video'));
 
-    if (navigator.mediaDevices?.enumerateDevices) {
-      navigator.mediaDevices.enumerateDevices().then(devices => {
-        setVideoDevices(devices.filter(d => d.kind === 'videoinput'));
-      }).catch(() => {});
+      if (navigator.mediaDevices?.enumerateDevices) {
+        navigator.mediaDevices.enumerateDevices().then(devices => {
+          setVideoDevices(devices.filter(d => d.kind === 'videoinput'));
+        }).catch(() => {});
+      }
     }
-  }, []);
+  }, [isTransparentMode]);
 
   // Local USB / Fixed Camera handling when ?broadcast=1
   useEffect(() => {
-    if (!isLocalBroadcast) return;
+    if (!isLocalBroadcast || isTransparentMode) return;
     let activeStream: MediaStream | null = null;
 
     const startCamera = async () => {
@@ -701,6 +744,7 @@ const StreamOverlayView: React.FC<StreamOverlayViewProps> = ({ tableParam }) => 
             )}
           </div>
 
+          {!isObsClean && (
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
             <button
               type="button"
@@ -775,6 +819,7 @@ const StreamOverlayView: React.FC<StreamOverlayViewProps> = ({ tableParam }) => 
               ⛶ PLEIN ÉCRAN
             </button>
           </div>
+          )}
         </div>
 
         {/* Multi-Table Video Grid */}
@@ -808,6 +853,7 @@ const StreamOverlayView: React.FC<StreamOverlayViewProps> = ({ tableParam }) => 
                 currentClub={currentClub}
                 videoDevices={videoDevices}
                 directorCam={assignedCam}
+                isObsClean={isObsClean}
                 onFocusTable={(tId) => {
                   const extVid = extractExternalVideoFromStreamUrl(t.liveStreamUrl || m?.liveStreamUrl)
                     || (assignedCam?.sourceType === 'external' ? (assignedCam.externalUrl || '') : '');
@@ -845,55 +891,197 @@ const StreamOverlayView: React.FC<StreamOverlayViewProps> = ({ tableParam }) => 
     );
   }
 
+  // Resolve table & match (supporting ?overlay=auto -> featured table / highest-stage live match / regional / CueScore)
+  const isAutoMode = activeTableParam === 'auto';
+  const sortedTablesList = Object.values(tables).sort((a, b) => a.number - b.number);
+
+  const autoResolved = (() => {
+    if (!isAutoMode) return null;
+
+    // 1. Explicit featured table chosen in Director Panel (synced via Supabase)
+    const featuredId = directorState.obsFeaturedTableId;
+    if (featuredId && featuredId !== 'auto' && tables[featuredId]) {
+      const fTable = tables[featuredId];
+      const fRaw = fTable.currentMatchId
+        ? matches[fTable.currentMatchId]
+        : Object.values(matches).find(m => m.tableId === fTable.id && isActiveLiveMatch(m, tournaments));
+      const fMatch = isActiveLiveMatch(fRaw, tournaments) ? fRaw : undefined;
+      return { table: fTable, match: fMatch };
+    }
+
+    // 2. Highest-stage active match (final > third_place > semi > quarter > ... > playing > live)
+    const liveMatches = Object.values(matches).filter(
+      m => isActiveLiveMatch(m, tournaments) && Boolean(m.player1Id && m.player2Id)
+    );
+    if (liveMatches.length > 0) {
+      const scored = liveMatches
+        .map(m => {
+          const stageScore = m.stage ? (STAGE_PRIORITY[m.stage] || 15) : 10;
+          const statusScore = m.status === 'playing' ? 200 : 0;
+          const tableScore = m.tableId ? 50 : 0;
+          return { m, priority: statusScore + stageScore + tableScore };
+        })
+        .sort((a, b) => b.priority - a.priority);
+      const bestMatch = scored[0].m;
+      const bestTable = bestMatch.tableId ? tables[bestMatch.tableId] : undefined;
+      return { table: bestTable, match: bestMatch };
+    }
+
+    // 3. Fallback: first occupied table or first table
+    const occupied = sortedTablesList.find(t => t.status === 'occupied' || Boolean(t.currentMatchId));
+    return { table: occupied || sortedTablesList[0], match: undefined };
+  })();
+
   // Find table by ID (e.g. 't1') or by number (e.g. '1') or by name
-  const table: Table | undefined = activeTableParam === 'live'
-    ? undefined
-    : Object.values(tables).find(t => 
-        t.id === activeTableParam || 
-        t.number.toString() === activeTableParam || 
-        t.name?.toLowerCase().includes(activeTableParam.toLowerCase())
-      );
+  const table: Table | undefined = isAutoMode
+    ? autoResolved?.table
+    : activeTableParam === 'live'
+      ? undefined
+      : Object.values(tables).find(t =>
+          t.id === activeTableParam ||
+          t.number.toString() === activeTableParam ||
+          t.name?.toLowerCase().includes(activeTableParam.toLowerCase())
+        );
+
+  // Synthetic match/players for Regional Match or CueScore Live when using ?overlay=auto
+  const autoExternalOverride = (() => {
+    if (!isAutoMode) return null;
+    if (directorState.situation === 'regional_match') {
+      const rm = directorState.regionalMatch;
+      const p1Name = rm.player1Name?.trim() || 'Joueur 1';
+      const p2Name = rm.player2Name?.trim() || 'Joueur 2';
+      const p1Obj: Player = {
+        id: 'reg_p1',
+        name: p1Name,
+        level: 'Amateur',
+        clubName: rm.player1Club?.trim() || undefined,
+        avatarUrl: rm.player1PhotoUrl?.trim() || undefined,
+        stats: { matchesPlayed: 0, wins: 0, winRate: 0 }
+      };
+      const p2Obj: Player = {
+        id: 'reg_p2',
+        name: p2Name,
+        level: 'Amateur',
+        clubName: rm.player2Club?.trim() || undefined,
+        avatarUrl: rm.player2PhotoUrl?.trim() || undefined,
+        stats: { matchesPlayed: 0, wins: 0, winRate: 0 }
+      };
+      const virtualMatch: Match = {
+        id: 'regional_live',
+        player1Id: 'reg_p1',
+        player2Id: 'reg_p2',
+        score1: rm.score1 ?? 0,
+        score2: rm.score2 ?? 0,
+        status: 'playing',
+        startTime: 0,
+        targetSets: rm.targetSets > 0 ? rm.targetSets : undefined
+      };
+      return {
+        match: virtualMatch,
+        p1: p1Obj,
+        p2: p2Obj,
+        title: rm.eventTitle?.trim() || 'Tournoi Régional',
+        rules: rm.targetSets > 0 ? `1er à ${rm.targetSets}` : ''
+      };
+    }
+    if (
+      directorState.situation === 'cuescore_live' &&
+      directorState.regionalMatch?.cueScoreHasActiveMatch &&
+      (directorState.regionalMatch.cueScoreCustomP1Name?.trim() ||
+        directorState.regionalMatch.cueScoreCustomP2Name?.trim())
+    ) {
+      const rm = directorState.regionalMatch;
+      const p1Name = rm.cueScoreCustomP1Name?.trim() || 'Joueur 1';
+      const p2Name = rm.cueScoreCustomP2Name?.trim() || 'Joueur 2';
+      const p1Obj: Player = {
+        id: 'cs_p1',
+        name: p1Name,
+        level: 'Amateur',
+        clubName: rm.cueScoreCustomP1Club?.trim() || undefined,
+        stats: { matchesPlayed: 0, wins: 0, winRate: 0 }
+      };
+      const p2Obj: Player = {
+        id: 'cs_p2',
+        name: p2Name,
+        level: 'Amateur',
+        clubName: rm.cueScoreCustomP2Club?.trim() || undefined,
+        stats: { matchesPlayed: 0, wins: 0, winRate: 0 }
+      };
+      const target = rm.cueScoreCustomTargetSets ?? 0;
+      const virtualMatch: Match = {
+        id: 'cuescore_live',
+        player1Id: 'cs_p1',
+        player2Id: 'cs_p2',
+        score1: rm.cueScoreCustomScore1 ?? 0,
+        score2: rm.cueScoreCustomScore2 ?? 0,
+        status: 'playing',
+        startTime: 0,
+        targetSets: target > 0 ? target : undefined
+      };
+      return {
+        match: virtualMatch,
+        p1: p1Obj,
+        p2: p2Obj,
+        title: rm.cueScoreTournamentName?.trim() || 'Live CueScore',
+        rules: target > 0 ? `1er à ${target}` : ''
+      };
+    }
+    return null;
+  })();
 
   // Find the match running on this table or standalone live channel
-  const rawMatch: Match | undefined = activeTableParam === 'live'
-    ? Object.values(matches).find(m => m.tableId === 'live' && m.status !== 'finished')
-    : (table?.currentMatchId
-        ? matches[table.currentMatchId]
-        : Object.values(matches).find(m => m.tableId === table?.id && isActiveLiveMatch(m, tournaments)));
-  const match: Match | undefined = isActiveLiveMatch(rawMatch, tournaments) ? rawMatch : undefined;
+  const rawMatch: Match | undefined = autoExternalOverride
+    ? autoExternalOverride.match
+    : isAutoMode
+      ? autoResolved?.match
+      : activeTableParam === 'live'
+        ? Object.values(matches).find(m => m.tableId === 'live' && m.status !== 'finished')
+        : (table?.currentMatchId
+            ? matches[table.currentMatchId]
+            : Object.values(matches).find(m => m.tableId === table?.id && isActiveLiveMatch(m, tournaments)));
+  const match: Match | undefined = autoExternalOverride
+    ? autoExternalOverride.match
+    : (isActiveLiveMatch(rawMatch, tournaments) ? rawMatch : undefined);
   const assignedTableDirectorCam = table
     ? directorState.cameras.find(c => !isVirtualScreenSource(c.sourceType) && c.assignmentType === 'table' && c.tableId === table.id)
     : undefined;
-  const isStandaloneLive = activeTableParam === 'live' || Boolean(match && !match.tournamentId);
-  const p1 = match ? players[match.player1Id] : undefined;
-  const p2 = match ? players[match.player2Id] : undefined;
+  const isStandaloneLive = Boolean(autoExternalOverride) || activeTableParam === 'live' || Boolean(match && !match.tournamentId);
+  const p1 = autoExternalOverride ? autoExternalOverride.p1 : (match ? players[match.player1Id] : undefined);
+  const p2 = autoExternalOverride ? autoExternalOverride.p2 : (match ? players[match.player2Id] : undefined);
 
   const matchTournament: Tournament | null = match?.tournamentId ? (tournaments[match.tournamentId] || activeTournament) : activeTournament;
   const tournamentSettings = matchTournament?.settings;
-  const rulesText = match
-    ? (getMatchScoringRules(match, matchTournament, players).formatLabel || '')
-    : (tournamentSettings
-        ? (tournamentSettings.qualifIsWinningSets
-            ? `1er à ${tournamentSettings.qualifNbSets}`
-            : `${tournamentSettings.qualifNbSets} manches`)
-        : '');
+  const rulesText = autoExternalOverride
+    ? autoExternalOverride.rules
+    : match
+      ? (getMatchScoringRules(match, matchTournament, players).formatLabel || '')
+      : (tournamentSettings
+          ? (tournamentSettings.qualifIsWinningSets
+              ? `1er à ${tournamentSettings.qualifNbSets}`
+              : `${tournamentSettings.qualifNbSets} manches`)
+          : '');
 
-  const effectiveExternalVideo =
-    externalVideoUrl ||
-    extractExternalVideoFromStreamUrl(table?.liveStreamUrl || match?.liveStreamUrl) ||
-    (assignedTableDirectorCam?.sourceType === 'external' ? (assignedTableDirectorCam.externalUrl || '') : '');
-  const effectiveWebRtcCam =
-    webrtcCamParam ||
-    (!effectiveExternalVideo && !vdoRoom
-      ? (extractWebRtcCamFromStreamUrl(table?.liveStreamUrl || match?.liveStreamUrl) ||
-         (assignedTableDirectorCam?.sourceType === 'smartphone_webrtc' ? assignedTableDirectorCam.id : ''))
-      : '');
-  const effectiveVdoRoom =
-    vdoRoom ||
-    (!effectiveExternalVideo && !effectiveWebRtcCam
-      ? extractVdoRoomFromStreamUrl(table?.liveStreamUrl || match?.liveStreamUrl)
-      : '');
-  const hasVideoLayer = Boolean(effectiveWebRtcCam || effectiveVdoRoom || isLocalBroadcast || effectiveExternalVideo);
+  const effectiveExternalVideo = isTransparentMode
+    ? ''
+    : (externalVideoUrl ||
+        extractExternalVideoFromStreamUrl(table?.liveStreamUrl || match?.liveStreamUrl) ||
+        (assignedTableDirectorCam?.sourceType === 'external' ? (assignedTableDirectorCam.externalUrl || '') : ''));
+  const effectiveWebRtcCam = isTransparentMode
+    ? ''
+    : (webrtcCamParam ||
+        (!effectiveExternalVideo && !vdoRoom
+          ? (extractWebRtcCamFromStreamUrl(table?.liveStreamUrl || match?.liveStreamUrl) ||
+             (assignedTableDirectorCam?.sourceType === 'smartphone_webrtc' ? assignedTableDirectorCam.id : ''))
+          : ''));
+  const effectiveVdoRoom = isTransparentMode
+    ? ''
+    : (vdoRoom ||
+        (!effectiveExternalVideo && !effectiveWebRtcCam
+          ? extractVdoRoomFromStreamUrl(table?.liveStreamUrl || match?.liveStreamUrl)
+          : ''));
+  const hasVideoLayer = isTransparentMode
+    ? false
+    : Boolean(effectiveWebRtcCam || effectiveVdoRoom || isLocalBroadcast || effectiveExternalVideo);
 
   return (
     <div
@@ -1066,7 +1254,7 @@ const StreamOverlayView: React.FC<StreamOverlayViewProps> = ({ tableParam }) => 
       )}
 
       {/* Floating Toolbar for Fixed Camera Selection, Zoom, Rotation & Fullscreen */}
-      {hasVideoLayer && (
+      {hasVideoLayer && !isObsClean && !isTransparentMode && (
         <div style={{
           position: 'absolute',
           bottom: position === 'top' ? '16px' : 'auto',
@@ -1280,18 +1468,59 @@ const StreamOverlayView: React.FC<StreamOverlayViewProps> = ({ tableParam }) => 
       {/* Custom Images & Text Banners Layer (configured in Studio Match Live) */}
       <LiveCustomOverlayLayer
         config={overlayConfig}
-        interactive={interactiveOverlayEdit}
-        selectedItemId={selectedOverlayItemId}
-        onSelectItem={setSelectedOverlayItemId}
-        onChangeConfig={handleUpdateOverlayConfig}
+        interactive={!isObsClean && interactiveOverlayEdit}
+        selectedItemId={isObsClean ? null : selectedOverlayItemId}
+        onSelectItem={isObsClean ? undefined : setSelectedOverlayItemId}
+        onChangeConfig={isObsClean ? undefined : handleUpdateOverlayConfig}
         previewScale={1}
       />
+
+      {/* Intermission Overlay when ?overlay=auto & Pause is active in Director */}
+      {isAutoMode && directorState.isIntermission && (
+        <div style={{
+          position: 'fixed',
+          inset: 0,
+          zIndex: 40,
+          background: 'radial-gradient(circle at 50% 35%, rgba(15, 32, 39, 0.96) 0%, rgba(10, 14, 22, 0.97) 55%, rgba(4, 6, 10, 0.98) 100%)',
+          borderTop: '4px solid #D4AF37',
+          borderBottom: '4px solid #D4AF37',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: '1.1rem',
+          textAlign: 'center',
+          padding: '2rem',
+          color: '#F8FAFC'
+        }}>
+          <div style={{ background: '#fff', padding: '12px', borderRadius: '14px', boxShadow: '0 10px 35px rgba(0,0,0,0.55)' }}>
+            <img
+              src={getClubLogoUrl(currentClub.logoUrl)}
+              alt={currentClub.name}
+              style={{ height: '84px', objectFit: 'contain' }}
+              onError={(e) => { e.currentTarget.src = defaultClubLogo; }}
+            />
+          </div>
+          <div style={{ fontSize: '0.92rem', fontWeight: 800, color: '#D4AF37', letterSpacing: '2px', textTransform: 'uppercase' }}>
+            {activeTournament ? `${currentClub.name} • ${activeTournament.name}` : currentClub.name}
+          </div>
+          <div style={{ fontSize: '2.1rem', fontWeight: 900, letterSpacing: '1px', textTransform: 'uppercase', maxWidth: '880px' }}>
+            {directorState.intermissionTitle || 'PAUSE — REPRISE DANS QUELQUES INSTANTS'}
+          </div>
+          <div style={{ width: '160px', height: '2px', background: 'rgba(212, 175, 55, 0.7)' }} />
+          {directorState.intermissionSubtitle && (
+            <div style={{ fontSize: '1.1rem', color: '#CBD5E1', fontWeight: 700 }}>
+              {directorState.intermissionSubtitle}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Broadcast Scoreboard Graphic */}
       {(table || isStandaloneLive) && match && p1 && p2 ? (
         <div
           onPointerDown={(e) => {
-            if (!interactiveOverlayEdit) return;
+            if (isObsClean || !interactiveOverlayEdit) return;
             e.stopPropagation();
             e.currentTarget.setPointerCapture(e.pointerId);
             setDraggingScoreboard({
@@ -1308,8 +1537,8 @@ const StreamOverlayView: React.FC<StreamOverlayViewProps> = ({ tableParam }) => 
             transform: overlayConfig.scoreboardCustomPos
               ? `translate(-50%, -50%) scale(${overlayConfig.scoreboardScale || 1})`
               : undefined,
-            cursor: interactiveOverlayEdit ? 'grab' : 'default',
-            outline: interactiveOverlayEdit ? '2px dashed #F59E0B' : 'none',
+            cursor: !isObsClean && interactiveOverlayEdit ? 'grab' : 'default',
+            outline: !isObsClean && interactiveOverlayEdit ? '2px dashed #F59E0B' : 'none',
             outlineOffset: '6px',
             zIndex: 15,
             display: 'flex',

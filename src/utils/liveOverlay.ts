@@ -259,6 +259,7 @@ interface OverlayChannelEntry {
   channel: ReturnType<typeof supabase.channel>;
   listeners: Set<OverlayConfigListener>;
   subscribed: boolean;
+  reconnectTimer: number | null;
 }
 
 const overlayChannelRegistry = new Map<string, OverlayChannelEntry>();
@@ -373,25 +374,28 @@ export const subscribeToLiveOverlayConfig = (
   window.addEventListener('mb-live-overlay-updated', handleCustomEvent);
   broadcastChannel?.addEventListener('message', handleBroadcastMessage);
 
-  // Supabase Realtime Broadcast for cross-device sync (PC -> Smartphone / TV) with multi-listener registry
-  let entry = overlayChannelRegistry.get(regKey);
-  if (!entry) {
+  // Supabase Realtime Broadcast for cross-device sync (PC -> Smartphone / TV / OBS CEF) with multi-listener registry & auto-reconnect
+  const attachOverlayChannel = (targetEntry: OverlayChannelEntry) => {
     const subKey = `live_overlay_${clubId || 'default'}_${channelId || 'live'}`;
-    const listeners = new Set<OverlayConfigListener>();
     const channel = supabase.channel(`public:${subKey}`);
-    entry = { channel, listeners, subscribed: false };
-    overlayChannelRegistry.set(regKey, entry);
+    targetEntry.channel = channel;
+    targetEntry.subscribed = false;
 
-    const activeEntry = entry;
     channel
       .on('broadcast', { event: 'overlay_config' }, (payload) => {
         const data = payload?.payload;
         if (data && data.clubId === clubId && (data.channelId || 'live') === channelId && data.config) {
+          const currentLocal = loadLiveOverlayConfig(clubId, channelId);
+          const incomingTs = Number(data.config.updatedAt) || 0;
+          const localTs = Number(currentLocal.updatedAt) || 0;
+          if (incomingTs > 0 && localTs > 0 && incomingTs < localTs) {
+            return;
+          }
           try {
             localStorage.setItem(storageKey, JSON.stringify(data.config));
           } catch {}
           const normalized = normalizeLiveOverlayConfig(data.config);
-          activeEntry.listeners.forEach(cb => {
+          targetEntry.listeners.forEach(cb => {
             try { cb(normalized); } catch {}
           });
         }
@@ -400,7 +404,9 @@ export const subscribeToLiveOverlayConfig = (
         const req = payload?.payload;
         if (req && req.clubId === clubId && (req.channelId || 'live') === channelId) {
           const current = loadLiveOverlayConfig(clubId, channelId);
+          // Répondre même si l'habillage a été vidé/masqué (dès qu'il a été modifié : updatedAt > 0)
           if (
+            (current.updatedAt || 0) > 0 ||
             current.images.length > 0 ||
             current.texts.length > 0 ||
             current.scoreboardCustomPos ||
@@ -408,7 +414,7 @@ export const subscribeToLiveOverlayConfig = (
             current.sponsorCarousel?.enabled
           ) {
             try {
-              activeEntry.channel.send({
+              targetEntry.channel.send({
                 type: 'broadcast',
                 event: 'overlay_config',
                 payload: { clubId, channelId, config: current }
@@ -419,16 +425,46 @@ export const subscribeToLiveOverlayConfig = (
       })
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
-          activeEntry.subscribed = true;
+          targetEntry.subscribed = true;
+          if (targetEntry.reconnectTimer !== null) {
+            window.clearTimeout(targetEntry.reconnectTimer);
+            targetEntry.reconnectTimer = null;
+          }
           try {
-            activeEntry.channel.send({
+            targetEntry.channel.send({
               type: 'broadcast',
               event: 'request_overlay_config',
               payload: { clubId, channelId }
             });
           } catch {}
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          targetEntry.subscribed = false;
+          const reg = overlayChannelRegistry.get(regKey);
+          if (!reg || reg !== targetEntry || reg.listeners.size === 0 || reg.channel !== channel) {
+            return;
+          }
+          if (targetEntry.reconnectTimer === null) {
+            targetEntry.reconnectTimer = window.setTimeout(() => {
+              targetEntry.reconnectTimer = null;
+              const stillReg = overlayChannelRegistry.get(regKey);
+              if (!stillReg || stillReg !== targetEntry || stillReg.listeners.size === 0) return;
+              try {
+                supabase.removeChannel(targetEntry.channel);
+              } catch {}
+              attachOverlayChannel(targetEntry);
+              fetchOverlayProjectsFromCloud(clubId).catch(() => {});
+            }, 5000);
+          }
         }
       });
+  };
+
+  let entry = overlayChannelRegistry.get(regKey);
+  if (!entry) {
+    const listeners = new Set<OverlayConfigListener>();
+    entry = { channel: null as any, listeners, subscribed: false, reconnectTimer: null };
+    overlayChannelRegistry.set(regKey, entry);
+    attachOverlayChannel(entry);
   } else if (entry.subscribed) {
     try {
       entry.channel.send({
@@ -450,6 +486,10 @@ export const subscribeToLiveOverlayConfig = (
     if (reg) {
       reg.listeners.delete(onUpdate);
       if (reg.listeners.size === 0) {
+        if (reg.reconnectTimer !== null) {
+          window.clearTimeout(reg.reconnectTimer);
+          reg.reconnectTimer = null;
+        }
         overlayChannelRegistry.delete(regKey);
         try {
           supabase.removeChannel(reg.channel);
@@ -484,6 +524,13 @@ export const readOverlayImageFile = (file: File, onLoaded: (dataUrl: string) => 
       const ctx = canvas.getContext('2d');
       if (ctx) {
         ctx.drawImage(img, 0, 0, w, h);
+        try {
+          const webpUrl = canvas.toDataURL('image/webp', 0.82);
+          if (webpUrl.startsWith('data:image/webp')) {
+            onLoaded(webpUrl);
+            return;
+          }
+        } catch {}
         onLoaded(canvas.toDataURL('image/png', 0.9));
       } else {
         onLoaded(src);
@@ -795,13 +842,63 @@ export const applyCloudOverlayProjectsRow = (clubId: string, row: any): { projec
 
   const localActive = loadActiveOverlayProjectId(clubId);
   const cloudActive = typeof settings.activeProjectId === 'string' ? settings.activeProjectId : null;
-  const effectiveActive =
-    (localActive && merged.some(p => p.id === localActive) ? localActive : null) ||
-    (cloudActive && merged.some(p => p.id === cloudActive) ? cloudActive : null);
+  const localActiveProj = localActive ? merged.find(p => p.id === localActive) || null : null;
+  const cloudActiveProj = cloudActive ? merged.find(p => p.id === cloudActive) || null : null;
+  const cloudRowUpdatedAt = Number(settings.updatedAt) || 0;
+
+  let effectiveActive: string | null = null;
+  if (cloudActiveProj && localActiveProj) {
+    const cloudScore = Math.max(cloudRowUpdatedAt, Number(cloudActiveProj.updatedAt) || 0);
+    const localScore = Number(localActiveProj.updatedAt) || 0;
+    effectiveActive = cloudScore >= localScore ? cloudActiveProj.id : localActiveProj.id;
+  } else if (cloudActiveProj) {
+    effectiveActive = cloudActiveProj.id;
+  } else if (localActiveProj) {
+    effectiveActive = localActiveProj.id;
+  }
+
   try {
     if (effectiveActive) localStorage.setItem(getActiveProjectStorageKey(clubId), effectiveActive);
     else localStorage.removeItem(getActiveProjectStorageKey(clubId));
   } catch {}
+
+  // Hydrater automatiquement la config active 'live' (ex. démarrage à froid d'OBS Browser Source CEF)
+  const chosenProject = effectiveActive ? merged.find(p => p.id === effectiveActive) || null : null;
+  if (chosenProject?.config) {
+    const currentLiveCfg = loadLiveOverlayConfig(clubId, 'live');
+    const incomingCfgTs = Math.max(
+      Number(chosenProject.config.updatedAt) || 0,
+      Number(chosenProject.updatedAt) || 0,
+      cloudRowUpdatedAt
+    );
+    const localLiveTs = Number(currentLiveCfg.updatedAt) || 0;
+    if (localLiveTs === 0 || incomingCfgTs > localLiveTs) {
+      const hydratedCfg: LiveOverlayConfig = {
+        ...normalizeLiveOverlayConfig(chosenProject.config),
+        updatedAt: incomingCfgTs || Date.now()
+      };
+      const liveStorageKey = getStorageKey(clubId, 'live');
+      try {
+        localStorage.setItem(liveStorageKey, JSON.stringify(hydratedCfg));
+      } catch {}
+      try {
+        window.dispatchEvent(
+          new CustomEvent('mb-live-overlay-updated', {
+            detail: { clubId, channelId: 'live', config: hydratedCfg }
+          })
+        );
+      } catch {}
+      try {
+        broadcastChannel?.postMessage({ clubId, channelId: 'live', config: hydratedCfg });
+      } catch {}
+      const regEntry = overlayChannelRegistry.get(`${clubId || 'default'}:live`);
+      if (regEntry) {
+        regEntry.listeners.forEach(cb => {
+          try { cb(hydratedCfg); } catch {}
+        });
+      }
+    }
+  }
 
   notifyOverlayProjectsChanged(clubId, merged, effectiveActive);
   return { projects: merged, activeProjectId: effectiveActive };

@@ -820,3 +820,24 @@ body.fx-neon .btn-outline:hover:not(:disabled) {
     animation: none !important;
   }
 }
+
+/* Transparence réelle pour OBS Studio Browser Source (?transparent=1 / ?scoreOnly=1) */
+html.mcb-obs-transparent,
+body.mcb-obs-transparent,
+body.mcb-obs-transparent #root {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+}
+
+/* Damier discret de transparence pour le simulateur / prévisualisation OBS */
+.obs-checkerboard-bg {
+  background-color: #1e293b;
+  background-image:
+    linear-gradient(45deg, #334155 25%, transparent 25%),
+    linear-gradient(-45deg, #334155 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #334155 75%),
+    linear-gradient(-45deg, transparent 75%, #334155 75%);
+  background-size: 32px 32px;
+  background-position: 0 0, 0 16px, 16px -16px, -16px 0;
+}

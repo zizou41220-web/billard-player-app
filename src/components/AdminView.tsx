@@ -14,7 +14,9 @@ import TournamentBracketView from './TournamentBracketView';
 import LeaderboardView from './LeaderboardView';
 import { LiveOverlayEditorPanel } from './LiveOverlayEditorPanel';
 import MultiCamDirectorPanel from './MultiCamDirectorPanel';
+import ObsPreviewModal from './ObsPreviewModal';
 import MatchTimerBadge from './MatchTimerBadge';
+import { downloadObsSceneCollection } from '../utils/obsSceneExport';
 import { getTournamentQualificationStatus } from '../utils/qualifiers';
 import { computeTournamentScheduleContext, sortTournamentMatchesForScheduling, getMatchStakeInfo } from '../utils/matchScheduler';
 import {
@@ -286,6 +288,7 @@ const AdminView: React.FC = () => {
   const [expandedQueueMatchId, setExpandedQueueMatchId] = useState<string | null>(null);
   const [openBillardMenuId, setOpenBillardMenuId] = useState<string | null>(null);
   const [showLiveTablesEditor, setShowLiveTablesEditor] = useState(false);
+  const [showObsPreviewModal, setShowObsPreviewModal] = useState(false);
   const [forfeitModalMatch, setForfeitModalMatch] = useState<any | null>(null);
   const [showConfirmFinalStageModal, setShowConfirmFinalStageModal] = useState(false);
   const [confirmFinalIncludeThirdPlace, setConfirmFinalIncludeThirdPlace] = useState(true);
@@ -358,10 +361,10 @@ const AdminView: React.FC = () => {
 
   const getAppBaseUrl = () => {
     if (typeof window === 'undefined') return '';
-    if (window.location.hostname === 'localhost') {
-      return __LAN_URL__.replace(/\/+$/, '');
-    }
     const cleanPath = window.location.pathname.replace(/\/index\.html$/, '').replace(/\/+$/, '');
+    if (window.location.hostname === 'localhost') {
+      return __LAN_URL__ ? __LAN_URL__.replace(/\/+$/, '') : `${window.location.origin}${cleanPath}`;
+    }
     return `${window.location.origin}${cleanPath}`;
   };
 
@@ -6192,7 +6195,30 @@ const AdminView: React.FC = () => {
             )}
 
             {liveStudioSubTab === 'overlay' && (
-              <div style={{ maxWidth: '920px', width: '100%', margin: '0 auto' }}>
+              <div style={{ maxWidth: '920px', width: '100%', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                <div style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '0.6rem',
+                  background: 'rgba(15, 23, 42, 0.75)',
+                  border: '1px solid rgba(59, 130, 246, 0.35)',
+                  borderRadius: '12px',
+                  padding: '0.65rem 0.9rem'
+                }}>
+                  <div style={{ fontSize: '0.78rem', color: '#CBD5E1' }}>
+                    <strong style={{ color: '#93C5FD' }}>📺 OBS Studio 100 % Web :</strong> prévisualisez votre habillage en 1920×1080 transparent ou téléchargez le pack scènes OBS (.json).
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-neon"
+                    onClick={() => setShowObsPreviewModal(true)}
+                    style={{ width: 'auto', padding: '0.45rem 0.9rem', fontSize: '0.78rem', fontWeight: 900 }}
+                  >
+                    <Tv size={15} /> 👁️ Prévisualiser &amp; Connecter OBS
+                  </button>
+                </div>
                 <LiveOverlayEditorPanel
                   clubId={currentClub.id}
                   channelId="live"
@@ -6205,6 +6231,29 @@ const AdminView: React.FC = () => {
                 />
               </div>
             )}
+
+            {showObsPreviewModal && (() => {
+              const base = getAppBaseUrl();
+              const encodedClub = encodeURIComponent(currentClub.id);
+              const transparentUrl = `${base}/?overlay=auto&club=${encodedClub}&obs=1&transparent=1`;
+              const directorUrl = `${base}/?tv=1&club=${encodedClub}&obs=1`;
+              return (
+                <ObsPreviewModal
+                  onClose={() => setShowObsPreviewModal(false)}
+                  transparentUrl={transparentUrl}
+                  directorUrl={directorUrl}
+                  initialProfile="transparent"
+                  onDownloadScenePack={() =>
+                    downloadObsSceneCollection({
+                      clubName: currentClub.name,
+                      clubId: currentClub.id,
+                      transparentUrl,
+                      directorUrl
+                    })
+                  }
+                />
+              );
+            })()}
           </div>
         )}
 

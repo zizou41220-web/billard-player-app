@@ -68,6 +68,7 @@ import {
   getCustomRelayUrl,
   getRtcIceConfig,
   hasCustomCameraImageGrading,
+  hydrateDirectorStateFromCloud,
   isVirtualScreenSource,
   loadDirectorState,
   loadStreamDestinations,
@@ -104,7 +105,22 @@ import {
   subscribeToOverlayProjects
 } from '../utils/liveOverlay';
 import { parseRtmpStreamInput } from '../utils/video';
-import { ObsStatusSnapshot, checkObsStatus, startObsStatusMonitor, startObsStream, stopObsStream } from '../utils/obsControl';
+import {
+  AutoConfigureObsSceneResult,
+  ObsSimulatorErrorMode,
+  ObsStatusSnapshot,
+  autoConfigureObsScene,
+  checkObsStatus,
+  getObsSimulatorErrorMode,
+  isObsSimulatorEnabled,
+  setObsSimulatorEnabled,
+  setObsSimulatorErrorMode,
+  startObsStatusMonitor,
+  startObsStream,
+  stopObsStream
+} from '../utils/obsControl';
+import { downloadObsSceneCollection } from '../utils/obsSceneExport';
+import ObsPreviewModal from './ObsPreviewModal';
 
 interface MultiCamDirectorPanelProps {
   getAppBaseUrl: () => string;
@@ -1157,16 +1173,49 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
   const [directorState, setDirectorState] = useState<MultiCamDirectorState>(() =>
     loadDirectorState(currentClub.id)
   );
-  const [destinations, setDestinations] = useState<StreamDestinationsConfig>(() => {
-    const loaded = loadStreamDestinations(currentClub.id);
+  const resolveInitialDestinations = (clubId: string): StreamDestinationsConfig => {
+    const loaded = loadStreamDestinations(clubId);
     const storedRelay = getCustomRelayUrl();
-    return storedRelay && !loaded.relayWsUrl ? { ...loaded, relayWsUrl: storedRelay } : loaded;
-  });
+    const withRelay = storedRelay && !loaded.relayWsUrl ? { ...loaded, relayWsUrl: storedRelay } : loaded;
+    if (typeof window !== 'undefined') {
+      try {
+        const hasSavedPref = Boolean(localStorage.getItem(`mb_director_destinations_${clubId || 'default'}`));
+        const host = window.location.hostname;
+        const isPublicHttps =
+          window.location.protocol === 'https:' &&
+          host !== 'localhost' &&
+          host !== '127.0.0.1';
+        if (!hasSavedPref && isPublicHttps && !withRelay.relayWsUrl) {
+          return { ...withRelay, broadcastEngine: 'obs' };
+        }
+      } catch {}
+    }
+    return withRelay;
+  };
+
+  const [destinations, setDestinations] = useState<StreamDestinationsConfig>(() =>
+    resolveInitialDestinations(currentClub.id)
+  );
   const [turnDraft, setTurnDraft] = useState<TurnServerConfig>(() =>
     loadTurnConfig() || { urls: '', username: '', credential: '' }
   );
   const [turnSavedFeedback, setTurnSavedFeedback] = useState<string | null>(null);
   const [showAdvancedNetwork, setShowAdvancedNetwork] = useState<boolean>(false);
+  const [obsProfile, setObsProfile] = useState<'transparent' | 'director'>('transparent');
+  const [showObsPreviewModal, setShowObsPreviewModal] = useState<boolean>(false);
+  const [obsAutoConfigBusy, setObsAutoConfigBusy] = useState<boolean>(false);
+  const [obsAutoConfigResult, setObsAutoConfigResult] = useState<AutoConfigureObsSceneResult | null>(null);
+  const [obsSimEnabled, setObsSimEnabled] = useState<boolean>(() => isObsSimulatorEnabled());
+  const [obsSimErrorMode, setObsSimErrorMode] = useState<ObsSimulatorErrorMode>(() => getObsSimulatorErrorMode());
+  const [obsEcoWifi, setObsEcoWifi] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      const saved = localStorage.getItem('mcb_obs_eco_wifi');
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
   const [overlayConfig, setOverlayConfig] = useState<LiveOverlayConfig>(() =>
     loadLiveOverlayConfig(currentClub.id, 'live')
   );
@@ -1174,7 +1223,9 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream | null>>({});
   const [usbStreams, setUsbStreams] = useState<Record<string, MediaStream | null>>({});
   const [rtcStates, setRtcStates] = useState<Record<string, string>>({});
-  const [monitorAudioOnPc, setMonitorAudioOnPc] = useState<boolean>(true);
+  const [monitorAudioOnPc, setMonitorAudioOnPc] = useState<boolean>(() =>
+    resolveInitialDestinations(currentClub.id).broadcastEngine !== 'obs'
+  );
   const [qrModalCamId, setQrModalCamId] = useState<string | null>(null);
   const [showPlatformsModal, setShowPlatformsModal] = useState<boolean>(false);
   const [copiedCamUrl, setCopiedCamUrl] = useState<boolean>(false);
@@ -1264,10 +1315,17 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
 
   useEffect(() => {
     setDirectorState(loadDirectorState(currentClub.id));
-    const loadedDest = loadStreamDestinations(currentClub.id);
-    const storedRelay = getCustomRelayUrl();
-    setDestinations(storedRelay && !loadedDest.relayWsUrl ? { ...loadedDest, relayWsUrl: storedRelay } : loadedDest);
+    setDestinations(resolveInitialDestinations(currentClub.id));
     setOverlayConfig(loadLiveOverlayConfig(currentClub.id, 'live'));
+
+    let cancelled = false;
+    hydrateDirectorStateFromCloud(currentClub.id)
+      .then((hydrated) => {
+        if (!cancelled && hydrated) {
+          setDirectorState(hydrated);
+        }
+      })
+      .catch(() => {});
 
     const unsubDir = subscribeToDirectorState(currentClub.id, setDirectorState);
     const unsubOv = subscribeToLiveOverlayConfig(currentClub.id, 'live', setOverlayConfig);
@@ -1282,6 +1340,7 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
       setActiveOverlayProjectId(nextAct);
     });
     return () => {
+      cancelled = true;
       unsubDir();
       unsubOv();
       unsubProj();
@@ -1311,10 +1370,11 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
       b.setPreviewCanvas(previewCanvasRef.current);
     }
     b.setQualityPreset(destinations.qualityPreset || '720p');
-    b.startRenderLoop();
     if (destinations.broadcastEngine === 'obs') {
+      b.stopRenderLoop();
       checkObsStatus(destinations.obsWsUrl, destinations.obsWsPassword).then(setObsStatus);
     } else {
+      b.startRenderLoop();
       b.checkRelayAvailability(destinations.relayWsUrl);
     }
 
@@ -1329,6 +1389,18 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
       broadcasterRef.current = null;
     };
   }, []);
+
+  // Mode Télécommande OBS : coupe la boucle canvas 30 FPS inutile et évite le double audio PC
+  useEffect(() => {
+    const b = broadcasterRef.current;
+    if (!b) return;
+    if (isObsMode) {
+      b.stopRenderLoop();
+      setMonitorAudioOnPc(false);
+    } else {
+      b.startRenderLoop();
+    }
+  }, [isObsMode]);
 
   useEffect(() => {
     const mergedStreams: Record<string, MediaStream | null> = {};
@@ -1352,7 +1424,10 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
       currentClub,
       overlayConfig
     });
-  }, [directorState, remoteStreams, usbStreams, tables, matches, players, tournaments, currentClub, overlayConfig]);
+    if (isObsMode) {
+      broadcasterRef.current?.drawFrame();
+    }
+  }, [directorState, remoteStreams, usbStreams, tables, matches, players, tournaments, currentClub, overlayConfig, isObsMode]);
 
   useEffect(() => {
     if (!isAnyLiveActive) {
@@ -1525,10 +1600,14 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
     signalingMapRef.current[camId] = sig;
   };
 
-  const webrtcKey = directorState.cameras
-    .filter(c => c.enabled && c.sourceType === 'smartphone_webrtc')
-    .map(c => c.id)
-    .join(',');
+  const webrtcPausedForObs = isObsMode && obsEcoWifi;
+
+  const webrtcKey = webrtcPausedForObs
+    ? ''
+    : directorState.cameras
+        .filter(c => c.enabled && c.sourceType === 'smartphone_webrtc')
+        .map(c => c.id)
+        .join(',');
 
   useEffect(() => {
     const activeIds = new Set(webrtcKey ? webrtcKey.split(',') : []);
@@ -1581,18 +1660,22 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
     };
   }, []);
 
-  const usbKey = directorState.cameras
-    .filter(c => c.enabled && c.sourceType === 'usb')
-    .map(c => `${c.id}:${c.usbDeviceId || 'default'}`)
-    .join('|');
+  const usbKey = isObsMode
+    ? ''
+    : directorState.cameras
+        .filter(c => c.enabled && c.sourceType === 'usb')
+        .map(c => `${c.id}:${c.usbDeviceId || 'default'}`)
+        .join('|');
 
   useEffect(() => {
     const wanted = new Map<string, string>();
-    directorState.cameras.forEach(c => {
-      if (c.enabled && c.sourceType === 'usb') {
-        wanted.set(c.id, c.usbDeviceId || 'default');
-      }
-    });
+    if (!isObsMode) {
+      directorState.cameras.forEach(c => {
+        if (c.enabled && c.sourceType === 'usb') {
+          wanted.set(c.id, c.usbDeviceId || 'default');
+        }
+      });
+    }
 
     Object.keys(usbStreamsRef.current).forEach(camId => {
       const cur = usbStreamsRef.current[camId];
@@ -1630,7 +1713,7 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
         } catch { }
       }
     });
-  }, [usbKey]);
+  }, [usbKey, isObsMode]);
 
   const updateDirector = (next: MultiCamDirectorState) => {
     setDirectorState(next);
@@ -2362,6 +2445,70 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
       broadcasterStatus.isRecordingLocal ||
       broadcasterStatus.commentatorMicActive)
   );
+  const obsBaseUrl = getAppBaseUrl();
+  const obsTransparentUrl = `${obsBaseUrl}/?overlay=auto&club=${encodeURIComponent(currentClub.id)}&obs=1&transparent=1`;
+  const obsDirectorUrl = `${obsBaseUrl}/?tv=1&club=${encodeURIComponent(currentClub.id)}&obs=1`;
+  const activeObsUrl = obsProfile === 'transparent' ? obsTransparentUrl : obsDirectorUrl;
+
+  const toggleObsEcoWifi = () => {
+    setObsEcoWifi(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('mcb_obs_eco_wifi', next ? '1' : '0');
+      } catch {}
+      return next;
+    });
+  };
+
+  const handleDownloadObsPack = () => {
+    downloadObsSceneCollection({
+      clubName: currentClub.name,
+      clubId: currentClub.id,
+      transparentUrl: obsTransparentUrl,
+      directorUrl: obsDirectorUrl
+    });
+  };
+
+  const handleAutoConfigureObs = async () => {
+    if (obsAutoConfigBusy) return;
+    setObsAutoConfigBusy(true);
+    setObsAutoConfigResult(null);
+    try {
+      const isTrans = obsProfile === 'transparent';
+      const res = await autoConfigureObsScene(destinations.obsWsUrl, destinations.obsWsPassword, {
+        sceneName: isTrans ? '🎱 MonClubBillard — Score Transparent' : '📺 MonClubBillard — Régie Complète',
+        inputName: isTrans ? 'MonClubBillard — Score Transparent (Overlay)' : 'MonClubBillard — Régie Complète (Source)',
+        url: activeObsUrl,
+        rerouteAudio: true,
+        switchScene: true,
+        transparentCss: isTrans
+      });
+      setObsAutoConfigResult(res);
+      if (res.ok) {
+        refreshObsStatus();
+      }
+    } finally {
+      setObsAutoConfigBusy(false);
+    }
+  };
+
+  const handleToggleObsSimulator = (nextOn: boolean) => {
+    setObsSimulatorEnabled(nextOn);
+    setObsSimEnabled(nextOn);
+    setObsAutoConfigResult(null);
+    if (!nextOn) {
+      setObsSimulatorErrorMode('none');
+      setObsSimErrorMode('none');
+    }
+    refreshObsStatus();
+  };
+
+  const handleChangeObsSimError = (mode: ObsSimulatorErrorMode) => {
+    setObsSimulatorErrorMode(mode);
+    setObsSimErrorMode(mode);
+    refreshObsStatus();
+  };
+
   const relayReady = isObsMode
     ? obsStatus.connected
     : Boolean(broadcasterStatus.connectedToRelay && broadcasterStatus.ffmpegAvailable);
@@ -2621,6 +2768,31 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
                 </>
               )}
             </button>
+
+            {isObsMode && (
+              <button
+                type="button"
+                className="btn btn-outline"
+                onClick={() => setShowObsPreviewModal(true)}
+                style={{
+                  width: 'auto',
+                  height: '30px',
+                  fontSize: '0.72rem',
+                  padding: '0 10px',
+                  borderRadius: '7px',
+                  background: 'rgba(59, 130, 246, 0.14)',
+                  color: '#93C5FD',
+                  borderColor: 'rgba(59, 130, 246, 0.45)',
+                  fontWeight: 700,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '5px'
+                }}
+                title="Prévisualiser la sortie OBS 1920×1080 (sans OBS installé)"
+              >
+                <Eye size={13} /> Aperçu OBS
+              </button>
+            )}
 
             <a
               href={`${getAppBaseUrl()}/?overlay=director&club=${encodeURIComponent(currentClub.id)}`}
@@ -2907,6 +3079,28 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
                   );
                 })}
               </div>
+              {isObsMode && (
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  onClick={toggleObsEcoWifi}
+                  style={{
+                    width: 'auto',
+                    height: '28px',
+                    fontSize: '0.7rem',
+                    padding: '0 8px',
+                    borderRadius: '6px',
+                    fontWeight: 700,
+                    background: obsEcoWifi ? 'rgba(16, 185, 129, 0.16)' : '#111827',
+                    borderColor: obsEcoWifi ? 'rgba(16, 185, 129, 0.5)' : 'rgba(255,255,255,0.14)',
+                    color: obsEcoWifi ? '#6EE7B7' : '#CBD5E1'
+                  }}
+                  title="Met en pause les flux vidéo WebRTC dans cet onglet Chrome pour éviter de doubler l'upload Wi-Fi des smartphones quand OBS reçoit déjà les caméras"
+                >
+                  📡 Éco Wi-Fi : {obsEcoWifi ? 'ON (OBS seul)' : 'OFF'}
+                </button>
+              )}
+
               <button
                 type="button"
                 className="btn btn-outline"
@@ -4805,10 +4999,9 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
 
             {isObsMode ? (
               (() => {
-                const obsBrowserUrl = `${getAppBaseUrl()}/?overlay=director&club=${encodeURIComponent(currentClub.id)}&obs=1`;
                 return (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-                    {/* 1. SOURCE NAVIGATEUR OBS / SORTIE TV */}
+                    {/* 1. CHOIX DU PROFIL OBS : SCORE TRANSPARENT vs RÉGIE COMPLÈTE */}
                     <div style={{
                       background: 'rgba(59, 130, 246, 0.08)',
                       border: '1px solid rgba(59, 130, 246, 0.35)',
@@ -4816,47 +5009,200 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
                       padding: '0.9rem',
                       display: 'flex',
                       flexDirection: 'column',
-                      gap: '0.55rem'
+                      gap: '0.65rem'
                     }}>
-                      <div style={{ fontWeight: 900, fontSize: '0.86rem', color: '#93C5FD' }}>
-                        1. Envoyer votre régie dans OBS Studio (sans aucun script .bat)
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.4rem' }}>
+                        <span style={{ fontWeight: 900, fontSize: '0.88rem', color: '#93C5FD' }}>
+                          1. Connecter OBS en 60 s (100 % Web, zéro clé USB, zéro .bat)
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-outline"
+                          onClick={toggleObsEcoWifi}
+                          style={{
+                            width: 'auto',
+                            padding: '2px 8px',
+                            fontSize: '0.68rem',
+                            fontWeight: 800,
+                            background: obsEcoWifi ? 'rgba(16, 185, 129, 0.16)' : 'rgba(255,255,255,0.05)',
+                            borderColor: obsEcoWifi ? 'rgba(16, 185, 129, 0.5)' : 'rgba(255,255,255,0.16)',
+                            color: obsEcoWifi ? '#6EE7B7' : '#CBD5E1'
+                          }}
+                          title="Évite de doubler les flux WebRTC / CPU entre Chrome et OBS sur le même PC"
+                        >
+                          📡 Éco Wi-Fi (vidéo uniquement dans OBS) : {obsEcoWifi ? 'ON' : 'OFF'}
+                        </button>
                       </div>
-                      <div style={{ fontSize: '0.74rem', color: '#E2E8F0', lineHeight: '1.45' }}>
-                        Dans OBS : cliquez sur <b>Sources → + → Navigateur</b>, collez le lien ci-dessous puis réglez <b>Largeur : 1920</b> et <b>Hauteur : 1080</b> (ou utilisez simplement <b>Capture de fenêtre</b> sur <b>Sortie TV</b>).
+
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '0.5rem' }}>
+                        <button
+                          type="button"
+                          onClick={() => setObsProfile('transparent')}
+                          style={{
+                            textAlign: 'left',
+                            padding: '0.6rem 0.75rem',
+                            borderRadius: '9px',
+                            border: `1.5px solid ${obsProfile === 'transparent' ? '#10B981' : 'rgba(255,255,255,0.14)'}`,
+                            background: obsProfile === 'transparent' ? 'rgba(16, 185, 129, 0.16)' : 'rgba(255,255,255,0.03)',
+                            color: '#fff',
+                            cursor: 'pointer'
+                          }}
+                        >
+                          <div style={{ fontWeight: 900, fontSize: '0.8rem', color: obsProfile === 'transparent' ? '#6EE7B7' : '#E2E8F0' }}>
+                            {obsProfile === 'transparent' ? '✓ ' : ''}Profil A : 🎱 Score Transparent
+                          </div>
+                          <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', marginTop: '2px', lineHeight: '1.35' }}>
+                            Recommandé si la webcam/caméra est gérée dans OBS. Fond 100 % transparent, zéro conflit USB.
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setObsProfile('director')}
+                          style={{
+                            textAlign: 'left',
+                            padding: '0.6rem 0.75rem',
+                            borderRadius: '9px',
+                            border: `1.5px solid ${obsProfile === 'director' ? '#3B82F6' : 'rgba(255,255,255,0.14)'}`,
+                            background: obsProfile === 'director' ? 'rgba(59, 130, 246, 0.18)' : 'rgba(255,255,255,0.03)',
+                            color: '#fff',
+                            cursor: 'pointer'
+                          }}
+                        >
+                          <div style={{ fontWeight: 900, fontSize: '0.8rem', color: obsProfile === 'director' ? '#93C5FD' : '#E2E8F0' }}>
+                            {obsProfile === 'director' ? '✓ ' : ''}Profil B : 📺 Régie Complète
+                          </div>
+                          <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', marginTop: '2px', lineHeight: '1.35' }}>
+                            Tout-en-un : mosaïque, caméras smartphones WebRTC, classements, pause & habillage dans 1 scène OBS.
+                          </div>
+                        </button>
                       </div>
+
+                      {obsProfile === 'transparent' && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', background: 'rgba(16,185,129,0.08)', border: '1px solid rgba(16,185,129,0.28)', borderRadius: '8px', padding: '0.45rem 0.65rem' }}>
+                          <span style={{ fontSize: '0.72rem', fontWeight: 800, color: '#6EE7B7', whiteSpace: 'nowrap' }}>
+                            🎱 Table vedette affichée sur le Score Transparent :
+                          </span>
+                          <select
+                            className="input-field"
+                            value={directorState.obsFeaturedTableId || 'auto'}
+                            onChange={(e) => updateDirector({ ...directorState, obsFeaturedTableId: e.target.value })}
+                            style={{ flex: '1 1 200px', fontSize: '0.74rem', padding: '4px 8px', background: '#0b1426', color: '#fff', fontWeight: 700 }}
+                          >
+                            <option value="auto">✨ Automatique (Finale / Demi / Match en cours prioritaire)</option>
+                            {sortedTables.map(t => (
+                              <option key={t.id} value={t.id}>
+                                {t.name || `Billard ${t.number}`}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      {/* ACTIONS ZÉRO-INSTALL : PACK JSON + AUTO-CONFIG WS + PRÉVISUALISATION 1920x1080 */}
                       <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn btn-neon"
+                          onClick={handleDownloadObsPack}
+                          style={{ width: 'auto', padding: '0.48rem 0.9rem', fontSize: '0.75rem', fontWeight: 900, color: '#000' }}
+                          title="Télécharge un fichier Collection de scènes OBS (.json) contenant les 2 scènes 1920×1080 prêtes à importer"
+                        >
+                          ⬇️ Télécharger Pack Scènes OBS (.json)
+                        </button>
+
+                        <button
+                          type="button"
+                          className="btn btn-outline"
+                          disabled={obsAutoConfigBusy}
+                          onClick={handleAutoConfigureObs}
+                          style={{
+                            width: 'auto',
+                            padding: '0.48rem 0.85rem',
+                            fontSize: '0.75rem',
+                            fontWeight: 800,
+                            background: 'rgba(16, 185, 129, 0.16)',
+                            borderColor: 'rgba(16, 185, 129, 0.55)',
+                            color: '#6EE7B7'
+                          }}
+                          title="Crée ou met à jour la scène et la Source Navigateur 1920×1080 automatiquement dans OBS via WebSocket v5"
+                        >
+                          {obsAutoConfigBusy ? '⏳ Configuration OBS…' : '⚡ Auto-créer la scène dans OBS'}
+                        </button>
+
+                        <button
+                          type="button"
+                          className="btn btn-outline"
+                          onClick={() => setShowObsPreviewModal(true)}
+                          style={{
+                            width: 'auto',
+                            padding: '0.48rem 0.85rem',
+                            fontSize: '0.75rem',
+                            fontWeight: 800,
+                            background: 'rgba(212, 175, 55, 0.14)',
+                            borderColor: 'rgba(212, 175, 55, 0.5)',
+                            color: '#FDE68A'
+                          }}
+                          title="Prévisualiser et tester l'habillage OBS 1920×1080 sur PC pro sans OBS installé"
+                        >
+                          👁️ Prévisualiser OBS (1920×1080)
+                        </button>
+                      </div>
+
+                      <div style={{ fontSize: '0.7rem', color: '#CBD5E1', lineHeight: '1.45', background: 'rgba(2, 6, 16, 0.55)', borderRadius: '8px', padding: '0.45rem 0.65rem', border: '1px solid rgba(255,255,255,0.08)' }}>
+                        <b>Import 3 clics au club (sans clé USB) :</b> 1. Cliquez sur <b>« ⬇️ Télécharger Pack Scènes OBS (.json) »</b> sur le PC du club → 2. Dans OBS, ouvrez <b>Collection de scènes → Importer</b> → 3. Sélectionnez le fichier dans <b>Téléchargements</b> (scènes 1920×1080 déjà prêtes !).
+                      </div>
+
+                      {obsAutoConfigResult && (
+                        <div style={{
+                          fontSize: '0.73rem',
+                          borderRadius: '8px',
+                          padding: '0.5rem 0.7rem',
+                          background: obsAutoConfigResult.ok ? 'rgba(16, 185, 129, 0.14)' : 'rgba(239, 68, 68, 0.14)',
+                          border: `1px solid ${obsAutoConfigResult.ok ? 'rgba(16, 185, 129, 0.45)' : 'rgba(239, 68, 68, 0.45)'}`,
+                          color: obsAutoConfigResult.ok ? '#D1FAE5' : '#FECACA',
+                          lineHeight: '1.4'
+                        }}>
+                          {obsAutoConfigResult.ok ? (
+                            <>
+                              <b>✅ OBS configuré automatiquement !</b> Scène <b>« {obsAutoConfigResult.sceneName} »</b> ({obsAutoConfigResult.canvasWidth}×{obsAutoConfigResult.canvasHeight}
+                              {obsAutoConfigResult.obsVersion ? ` • OBS ${obsAutoConfigResult.obsVersion}` : ''})
+                              {obsAutoConfigResult.createdInput ? ' créée.' : ' mise à jour et rafraîchie.'}
+                              {obsAutoConfigResult.warning && (
+                                <div style={{ marginTop: '4px', color: '#FDE68A' }}>⚠️ {obsAutoConfigResult.warning}</div>
+                              )}
+                            </>
+                          ) : (
+                            <>⚠️ {obsAutoConfigResult.error}</>
+                          )}
+                        </div>
+                      )}
+
+                      {/* URL OBS PROPRE (&obs=1 GARANTI) */}
+                      <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
                         <input
                           type="text"
                           readOnly
                           className="input-field"
-                          value={obsBrowserUrl}
+                          value={activeObsUrl}
                           style={{ flex: '1 1 260px', fontSize: '0.72rem', padding: '0.45rem 0.65rem' }}
                         />
                         <button
                           type="button"
-                          className="btn btn-neon"
+                          className="btn btn-outline"
                           onClick={() => {
-                            navigator.clipboard?.writeText(obsBrowserUrl);
+                            navigator.clipboard?.writeText(activeObsUrl);
                             setCopiedLinkId('obs_browser_url');
                             setTimeout(() => setCopiedLinkId(null), 2000);
                           }}
-                          style={{ width: 'auto', padding: '0.45rem 0.85rem', fontSize: '0.74rem', fontWeight: 900, color: '#000' }}
+                          style={{ width: 'auto', padding: '0.45rem 0.85rem', fontSize: '0.74rem', fontWeight: 800, borderColor: 'rgba(147,197,253,0.5)', color: '#93C5FD' }}
                         >
                           {copiedLinkId === 'obs_browser_url' ? '✅ Lien copié !' : '📋 Copier lien OBS'}
                         </button>
-                        <a
-                          href={`${getAppBaseUrl()}/?overlay=director&club=${encodeURIComponent(currentClub.id)}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="btn btn-outline"
-                          style={{ width: 'auto', padding: '0.45rem 0.8rem', fontSize: '0.74rem', textDecoration: 'none' }}
-                        >
-                          <Tv size={14} /> Ouvrir Sortie TV
-                        </a>
                       </div>
                     </div>
 
-                    {/* 2. PILOTAGE OPTIONNEL OBS WEBSOCKET */}
+                    {/* 2. PILOTAGE OPTIONNEL OBS WEBSOCKET + SIMULATEUR PC PRO */}
                     <div style={{
                       background: 'rgba(255,255,255,0.03)',
                       border: '1px solid rgba(255,255,255,0.12)',
@@ -4868,22 +5214,82 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
                     }}>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.4rem' }}>
                         <span style={{ fontWeight: 900, fontSize: '0.84rem', color: '#F8FAFC' }}>
-                          2. Pilotage 1-clic depuis l'appli (OBS WebSocket intégré à OBS 28+)
+                          2. Pilotage 1-clic OBS WebSocket v5 (Optionnel)
                         </span>
-                        <span style={{
-                          fontSize: '0.68rem',
-                          fontWeight: 800,
-                          padding: '2px 8px',
-                          borderRadius: '999px',
-                          background: obsStatus.connected ? 'rgba(16, 185, 129, 0.2)' : 'rgba(148, 163, 184, 0.14)',
-                          color: obsStatus.connected ? '#6EE7B7' : '#CBD5E1'
-                        }}>
-                          {obsStatus.streaming ? '🔴 En direct dans OBS' : obsStatus.connected ? '🟢 Connecté à OBS' : 'Optionnel'}
-                        </span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                          <label
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '5px',
+                              fontSize: '0.69rem',
+                              fontWeight: 800,
+                              color: obsSimEnabled ? '#FDE68A' : '#CBD5E1',
+                              background: obsSimEnabled ? 'rgba(245, 158, 11, 0.16)' : 'rgba(255,255,255,0.05)',
+                              border: `1px solid ${obsSimEnabled ? 'rgba(245, 158, 11, 0.5)' : 'rgba(255,255,255,0.14)'}`,
+                              padding: '2px 8px',
+                              borderRadius: '999px',
+                              cursor: 'pointer'
+                            }}
+                            title="Simule un OBS Studio 30.2 en mémoire pour tester tous les boutons depuis votre PC pro sans installer OBS"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={obsSimEnabled}
+                              onChange={(e) => handleToggleObsSimulator(e.target.checked)}
+                            />
+                            🧪 Simulateur OBS (tester sans OBS)
+                          </label>
+                          <span style={{
+                            fontSize: '0.68rem',
+                            fontWeight: 800,
+                            padding: '2px 8px',
+                            borderRadius: '999px',
+                            background: obsStatus.connected ? 'rgba(16, 185, 129, 0.2)' : 'rgba(148, 163, 184, 0.14)',
+                            color: obsStatus.connected ? '#6EE7B7' : '#CBD5E1'
+                          }}>
+                            {obsStatus.streaming
+                              ? '🔴 En direct dans OBS'
+                              : obsStatus.connected
+                                ? `🟢 Connecté${obsStatus.obsVersion ? ` (OBS ${obsStatus.obsVersion})` : ''}`
+                                : 'Optionnel'}
+                          </span>
+                        </div>
                       </div>
+
                       <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: '1.4' }}>
-                        Si vous souhaitez lancer/arrêter OBS directement avec le bouton rouge de l'appli : dans OBS ouvrez <b>Outils → Paramètres du serveur WebSocket → Activer le serveur WebSocket</b> (port 4455). Sinon cliquez simplement sur « Démarrer le streaming » dans OBS.
+                        <b>Important :</b> la Source Navigateur OBS fonctionne déjà <b>sans WebSocket</b> (cliquez simplement sur « Démarrer le streaming » dans OBS). Activez WebSocket dans OBS (<b>Outils → Paramètres du serveur WebSocket</b>, port 4455) uniquement pour l'auto-création de scène et le bouton Démarrer/Arrêter depuis cette page.
                       </div>
+
+                      {obsSimEnabled && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap', fontSize: '0.7rem', color: '#FDE68A', background: 'rgba(245, 158, 11, 0.1)', border: '1px solid rgba(245, 158, 11, 0.35)', borderRadius: '8px', padding: '0.4rem 0.65rem' }}>
+                          <b>🧪 Scénario simulateur :</b>
+                          {([
+                            { id: 'none' as const, label: '✅ OBS Connecté' },
+                            { id: 'wrong_password' as const, label: '🔑 Mauvais MDP (4009)' },
+                            { id: 'offline' as const, label: '🔌 OBS Hors ligne' }
+                          ]).map(sc => (
+                            <button
+                              key={sc.id}
+                              type="button"
+                              onClick={() => handleChangeObsSimError(sc.id)}
+                              style={{
+                                padding: '2px 8px',
+                                borderRadius: '5px',
+                                fontSize: '0.68rem',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                                border: `1px solid ${obsSimErrorMode === sc.id ? '#F59E0B' : 'rgba(255,255,255,0.16)'}`,
+                                background: obsSimErrorMode === sc.id ? 'rgba(245,158,11,0.25)' : '#0E1525',
+                                color: obsSimErrorMode === sc.id ? '#FEF3C7' : '#CBD5E1'
+                              }}
+                            >
+                              {sc.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
                       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.55rem' }}>
                         <div>
                           <label style={{ fontSize: '0.7rem', color: '#CBD5E1', fontWeight: 700, display: 'block', marginBottom: '3px' }}>
@@ -4916,8 +5322,112 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
                         </div>
                       </div>
                       {obsStatus.error && (
-                        <div style={{ fontSize: '0.72rem', color: '#FCA5A5', background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.35)', borderRadius: '8px', padding: '0.45rem 0.65rem' }}>
+                        <div style={{ fontSize: '0.72rem', color: '#FCA5A5', background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.35)', borderRadius: '8px', padding: '0.45rem 0.65rem', lineHeight: '1.4' }}>
                           {obsStatus.error}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 3. SERVEUR TURN WEBRTC ACCESSIBLE AUSSI EN MODE OBS */}
+                    <div style={{
+                      background: 'rgba(255,255,255,0.025)',
+                      border: '1px solid rgba(255,255,255,0.12)',
+                      borderRadius: '11px',
+                      overflow: 'hidden'
+                    }}>
+                      <button
+                        type="button"
+                        onClick={() => setShowAdvancedNetwork(v => !v)}
+                        style={{
+                          width: '100%',
+                          background: 'transparent',
+                          border: 'none',
+                          padding: '0.55rem 0.85rem',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          color: '#CBD5E1',
+                          fontSize: '0.75rem',
+                          fontWeight: 800,
+                          cursor: 'pointer'
+                        }}
+                      >
+                        <span>
+                          📡 Serveur TURN WebRTC (optionnel — caméras smartphones sur Wi-Fi strict / 4G)
+                          {turnDraft.urls.trim() && (
+                            <span style={{ marginLeft: '8px', fontSize: '0.66rem', color: '#38BDF8', background: 'rgba(56,189,248,0.16)', padding: '1px 7px', borderRadius: '999px' }}>
+                              Actif
+                            </span>
+                          )}
+                        </span>
+                        {showAdvancedNetwork ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                      </button>
+
+                      {showAdvancedNetwork && (
+                        <div style={{ padding: '0.7rem 0.85rem', borderTop: '1px solid rgba(255,255,255,0.08)', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                          {turnSavedFeedback && (
+                            <span style={{ fontSize: '0.7rem', color: '#34D399', fontWeight: 800 }}>{turnSavedFeedback}</span>
+                          )}
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '0.45rem' }}>
+                            <input
+                              type="text"
+                              className="input-field"
+                              placeholder="turn:serveur.exemple.fr:3478"
+                              value={turnDraft.urls}
+                              onChange={(e) => setTurnDraft(prev => ({ ...prev, urls: e.target.value }))}
+                              style={{ fontSize: '0.75rem', padding: '0.42rem 0.6rem' }}
+                            />
+                            <input
+                              type="text"
+                              className="input-field"
+                              placeholder="Utilisateur TURN (optionnel)"
+                              value={turnDraft.username || ''}
+                              onChange={(e) => setTurnDraft(prev => ({ ...prev, username: e.target.value }))}
+                              style={{ fontSize: '0.75rem', padding: '0.42rem 0.6rem' }}
+                            />
+                            <input
+                              type={showStreamKeys ? 'text' : 'password'}
+                              name="mcb-obs-turn-credential"
+                              autoComplete="new-password"
+                              data-lpignore="true"
+                              className="input-field"
+                              placeholder="Mot de passe TURN"
+                              value={turnDraft.credential || ''}
+                              onChange={(e) => setTurnDraft(prev => ({ ...prev, credential: e.target.value }))}
+                              style={{ fontSize: '0.75rem', padding: '0.42rem 0.6rem' }}
+                            />
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              className="btn btn-outline"
+                              onClick={() => {
+                                saveTurnConfig(turnDraft.urls.trim() ? turnDraft : null);
+                                Object.keys(signalingMapRef.current).forEach(camId => setupWebRtcForCamera(camId));
+                                setTurnSavedFeedback(turnDraft.urls.trim() ? '✅ TURN enregistré & synchronisé vers OBS/smartphones' : '✅ TURN désactivé (STUN Google)');
+                                window.setTimeout(() => setTurnSavedFeedback(null), 2600);
+                              }}
+                              style={{ width: 'auto', fontSize: '0.72rem', padding: '0.35rem 0.75rem', borderColor: 'rgba(212,175,55,0.5)', color: '#FDE68A' }}
+                            >
+                              Enregistrer TURN
+                            </button>
+                            {turnDraft.urls && (
+                              <button
+                                type="button"
+                                className="btn btn-outline"
+                                onClick={() => {
+                                  const empty = { urls: '', username: '', credential: '' };
+                                  setTurnDraft(empty);
+                                  saveTurnConfig(null);
+                                  setTurnSavedFeedback('TURN effacé');
+                                  window.setTimeout(() => setTurnSavedFeedback(null), 2000);
+                                }}
+                                style={{ width: 'auto', fontSize: '0.72rem', padding: '0.35rem 0.7rem', color: '#FCA5A5' }}
+                              >
+                                Effacer TURN
+                              </button>
+                            )}
+                          </div>
                         </div>
                       )}
                     </div>
@@ -5474,6 +5984,16 @@ export const MultiCamDirectorPanel: React.FC<MultiCamDirectorPanelProps> = ({ ge
             </button>
           </div>
         </div>
+      )}
+      {/* 5. MODALE PRÉVISUALISATION OBS 1920x1080 (PC PRO SANS OBS) */}
+      {showObsPreviewModal && (
+        <ObsPreviewModal
+          onClose={() => setShowObsPreviewModal(false)}
+          transparentUrl={obsTransparentUrl}
+          directorUrl={obsDirectorUrl}
+          initialProfile={obsProfile}
+          onDownloadScenePack={handleDownloadObsPack}
+        />
       )}
     </div>
   );

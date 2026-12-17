@@ -457,9 +457,15 @@ async function fetchJsonWithTimeout(url: string, timeoutMs: number = 7000): Prom
   }
 }
 
+function isLocalOrigin(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname;
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+}
+
 /**
  * Récupère et normalise les données d'un tournoi CueScore depuis son URL ou ID,
- * en utilisant le proxy local (Vite / relais PC), l'API directe ou le fallback CORS.
+ * en utilisant le proxy local uniquement sur localhost, sinon directement l'API / fallback CORS.
  */
 export async function fetchCueScoreTournament(inputOrId: string): Promise<CueScoreTournamentData> {
   const tournamentId = extractCueScoreId(inputOrId);
@@ -471,12 +477,18 @@ export async function fetchCueScoreTournament(inputOrId: string): Promise<CueSco
 
   const encodedId = encodeURIComponent(tournamentId);
   const directApiUrl = `https://api.cuescore.com/tournament/?id=${encodedId}`;
-  const candidates = [
-    `/api/cuescore?id=${encodedId}`,
-    `http://127.0.0.1:8765/api/cuescore?id=${encodedId}`,
-    directApiUrl,
-    `https://api.allorigins.win/raw?url=${encodeURIComponent(directApiUrl)}`
-  ];
+  const local = isLocalOrigin();
+  const candidates = local
+    ? [
+        `/api/cuescore?id=${encodedId}`,
+        `http://127.0.0.1:8765/api/cuescore?id=${encodedId}`,
+        directApiUrl,
+        `https://api.allorigins.win/raw?url=${encodeURIComponent(directApiUrl)}`
+      ]
+    : [
+        directApiUrl,
+        `https://api.allorigins.win/raw?url=${encodeURIComponent(directApiUrl)}`
+      ];
 
   let lastError: unknown = null;
   for (const url of candidates) {
@@ -490,6 +502,8 @@ export async function fetchCueScoreTournament(inputOrId: string): Promise<CueSco
 
   const reason = lastError instanceof Error ? lastError.message : 'Erreur réseau';
   throw new Error(
-    `Impossible de récupérer le tournoi CueScore #${tournamentId} (${reason}). Vérifiez votre connexion Internet ou lancez "npm run relay" sur le PC.`
+    local
+      ? `Impossible de récupérer le tournoi CueScore #${tournamentId} (${reason}). Vérifiez votre connexion Internet ou lancez "npm run relay" sur le PC.`
+      : `Impossible de récupérer le tournoi CueScore #${tournamentId} (${reason}). Vérifiez votre connexion Internet ou réessayez dans quelques instants (l'API CueScore ou le relais CORS est momentanément indisponible).`
   );
 }

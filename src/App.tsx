@@ -39,6 +39,7 @@ const LazyFallback = () => (
 function App() {
   const urlParams = new URLSearchParams(window.location.search);
   const cameraParam = urlParams.get('camera');
+  const tvParam = urlParams.get('tv');
   const overlayTableParam = urlParams.get('overlay') || urlParams.get('stream');
   const matchParam = urlParams.get('match');
   const tableParam = urlParams.get('table');
@@ -91,10 +92,10 @@ function App() {
 
   // Inform store whether this device is actively running Admin mode (guards autoDispatch)
   useEffect(() => {
-    const active = !cameraParam && !overlayTableParam && appMode === 'admin';
+    const active = !cameraParam && !overlayTableParam && !tvParam && appMode === 'admin';
     setAdminActive(active);
     return () => setAdminActive(false);
-  }, [appMode, cameraParam, overlayTableParam, setAdminActive]);
+  }, [appMode, cameraParam, overlayTableParam, tvParam, setAdminActive]);
 
   // Initial sync + deep-link launch
   useEffect(() => {
@@ -199,6 +200,15 @@ function App() {
           cameraId={cameraParam}
           clubId={clubParam || useStore.getState().currentClub.id}
         />
+      </Suspense>
+    );
+  }
+
+  // Short permanent Director TV Output URL (?tv=1&club=bc41&obs=1)
+  if (tvParam) {
+    return (
+      <Suspense fallback={<LazyFallback />}>
+        <StreamOverlayView tableParam="director" />
       </Suspense>
     );
   }
